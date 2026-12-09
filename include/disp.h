@@ -71,6 +71,7 @@ typedef struct {
   String chip0, chip1, type;
   int64_t time;
   u32_t no, maxFiles;
+  bool compressed;
 } tDispData;
 
 // void redrawOnCore0();
@@ -80,8 +81,10 @@ void serialModeUpdateFooter();
 void serialModeResetVisual();
 void serialModeDraw();  // シリアルモード画面描画
 
+void midiModeShow();  // MIDI モード画面表示
+
 // 現在の画面表示モード
-enum class ViewMode { Player, Config, Serial, Visual, Browser };
+enum class ViewMode { Player, Config, Serial, Visual, Browser, Midi };
 
 // 画面 クラス
 class Disp {
@@ -268,8 +271,6 @@ class Panel {
 // プレイヤー画面クラス
 class PlayerWindow {
  public:
-  PlayerWindow() : _sprHeader(&lcd) {
-  }
   void init();
   void drawBG();                    // 背景描画
   void redraw();                    // プレーヤー描画
@@ -289,7 +290,6 @@ class PlayerWindow {
 
  private:
   void updateHeader(int64_t sec, bool visible, uint32_t ticksToWait);
-  LGFX_Sprite _sprHeader;  // ヘッダ部分のスプライト
 };
 
 extern PlayerWindow playerWindow;

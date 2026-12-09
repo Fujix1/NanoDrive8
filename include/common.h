@@ -79,6 +79,11 @@
 #define MAX_PCM_SIZE (MAX_PDX_SIZE * 4)
 #define MAX_FILE_SIZE (PCM_OFFSET + MAX_PCM_SIZE)
 
+// ZMD/ZPD share the MDX/PDX and decoded PCM regions.
+#define MAX_ZMD_SIZE MAX_MDX_SIZE
+#define ZPD_OFFSET PDX_OFFSET
+#define MAX_ZPD_SIZE MAX_PDX_SIZE
+
 // 描画タイマー更新停止 (0: 無効, 1: 有効)
 #define ND_DISABLE_DISP_TIMER_UPDATE 0
 

@@ -51,6 +51,11 @@
  *  copied below, and is also available with a FAQ at:
  *  https://openfontlicense.org
  *
+ *  ZMD v2 playback references Z-MUSIC SYSTEM v2.08 (kg68k/zmusic2).
+ *  Original Z-MUSIC SYSTEM
+ *  Copyright (C) 1991, 1992, 1993, 1994 Zenji Nishikawa (ZENJI SOFT).
+ *  URL: https://github.com/kg68k/zmusic2
+ *
  */
 
 #include <driver/gpio.h>
@@ -68,8 +73,10 @@
 #include "leds.h"
 #include "mdx.h"
 #include "okim6258.h"
+#include "otg.h"
 #include "serialman.h"
 #include "vgm.h"
+#include "zmusic.h"
 
 void setup() {
   disableCore0WDT();  // ウォッチドッグ0無効化
@@ -83,29 +90,39 @@ void setup() {
   pinMode(A0, OUTPUT);
   pinMode(A1, OUTPUT);
 
-  // HWCDC の起動後の resize は RX キューを削除するため、割り込み開始前に確保する。
-  serialMan.beginUsb();
-  Serial.printf("Heap - %'d Bytes free\n", ESP.getFreeHeap());
+  // USB の初期化前に起動モードを決める。
+  ndConfig.init();
+  ndConfig.loadCfg();
+  if (ND::currentMode != MODE_MIDI) {
+    // HWCDC の起動後の resize は RX キューを削除するため、割り込み開始前に確保する。
+    serialMan.beginUsb();
+  }
   Serial.printf("Flash - %'d Bytes at %'d\n", ESP.getFlashChipSize(), ESP.getFlashChipSpeed());
-  Serial.printf("PSRAM - Total %'d, Free %'d\n", ESP.getPsramSize(), ESP.getFreePsram());
 
   delay(200);
   Wire.begin(I2C_SDA, I2C_SCL, I2C_CLOCK);
 
+  const bool psramReady = psramInit();
   // ディスプレイ初期化
   if (!disp.init()) {
     Serial.println("disp.init() failed.");
+    vTaskSuspend(nullptr);
+    return;
   }
 
   lcd.setFont(&fonts::Font2);
   lcd.println("NANO DRIVE 8");
-  lcd.println("2024 -2026 Fujix@e2j.net");
-  lcd.printf("Firmware ver %s\n\n", ND_FIRMWARE_VERSION);
+  lcd.println("2024 -2027 Fujix@e2j.net");
+  lcd.printf("Firmware ver %s\n", ND_FIRMWARE_VERSION);
+  if (ND::currentMode == MODE_MIDI) {
+    lcd.println("OTG MIDI mode.");
+  }
+  lcd.printf("\n");
 
   delay(300);  // 安定用必須
 
   // PSRAM 初期化確認
-  if (psramInit()) {
+  if (psramReady) {
     lcd.printf("PSRAM initialized.\n");
   } else {
     lcd.printf("[ERROR] PSRAM not available.\n");
@@ -114,9 +131,6 @@ void setup() {
 
   delay(300);  // 安定用必須
 
-  // ユーザ設定
-  ndConfig.init();
-  ndConfig.loadCfg();
   const tLastView savedLastView = ndConfig.loadLastView();
 
   // The GPIO service is shared by OKI and input pins. Serial audio reads
@@ -149,7 +163,22 @@ void setup() {
   // Lovyanの初期化で上書きされるので、initDisp();の後に呼び出す
   FM.begin();
 
-  // 両モードで使用する鍵盤・メーター画像を、受信開始前に初期化する。
+  // MIDI モードでは SD カードから曲順を構築し、USB ホストを起動する。
+  if (ND::currentMode == MODE_MIDI) {
+    FM.reset();
+    Leds.init();
+    otg_start();
+    if (ndFile.mountSD() && fileTree.begin("/")) {
+      ndFile.restoreSelection();
+    }
+    if (!ndFile.currentNode) Serial.println("[ERROR] No playable MIDI file.");
+    cfgWindow.init();
+    midiModeShow();
+    input.setEnabled(true);
+    return;
+  }
+
+  // プレーヤーとシリアルで使用する鍵盤・メーター画像を、受信開始前に初期化する。
   visualWindow.init();
 
   // シリアルモードでは SD や再生用タスクを初期化せず、設定画面と入力を有効にする。
@@ -176,12 +205,7 @@ void setup() {
     ESP.restart();
   }
 
-  Serial.printf("Heap - %'d Bytes free, Min free heap %'d\n", ESP.getFreeHeap(),
-                ESP.getMinFreeHeap());
   Serial.printf("Flash - %'d Bytes at %'d\n", ESP.getFlashChipSize(), ESP.getFlashChipSpeed());
-  Serial.printf("PSRAM - Total %'d, Free %'d\n", ESP.getPsramSize(), ESP.getFreePsram());
-  Serial.printf("Heap largest free block - %'d\n",
-                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   //
 
   if (!fileTree.begin("/")) {
@@ -211,42 +235,7 @@ void setup() {
   // 入力有効化
   input.setEnabled(true);
 
-  // 読み込み履歴復元新処理
-  String savedNodePath = ndConfig.loadNodePath();
-  Node* savedNode = fileTree.findNodeByPath(savedNodePath);
-  Node* firstDir = fileTree.getNextDirNode(fileTree.getRoot());
-  Node* firstFile = firstDir ? fileTree.getNextFileNode(firstDir, false) : nullptr;
-  ndFile.currentNode = firstFile;
-
-  switch (ndConfig.get(CFG_HISTORY)) {
-    case HISTORY_FOLDER: {
-      if (savedNode) {
-        Node* savedDir = (savedNode->type == NODE_TYPE_DIR) ? savedNode : savedNode->parent;
-        if (savedDir && savedDir != fileTree.getRoot()) {
-          Node* savedFirstFile = fileTree.getNextFileNode(savedDir, false);
-          if (savedFirstFile) {
-            ndFile.currentNode = savedFirstFile;
-          }
-        }
-      }
-      break;
-    }
-    case HISTORY_FILE: {
-      if (savedNode) {
-        if (savedNode->type == NODE_TYPE_FILE) {
-          ndFile.currentNode = savedNode;
-        } else {
-          Node* firstFile = fileTree.getNextFileNode(savedNode, false);
-          if (firstFile) {
-            ndFile.currentNode = firstFile;
-          }
-        }
-      }
-      break;
-    }
-    default:
-      break;
-  }
+  ndFile.restoreSelection();
 
   if (!ndFile.currentNode) {
     lcd.printf("[ERROR] No playable file.\n");
@@ -273,7 +262,7 @@ void setup() {
 }
 
 void loop() {
-  if (ND::currentMode == MODE_SERIAL) {
+  if (ND::currentMode != MODE_PLAYER) {
     while (1) {
       input.inputHandler();
       vTaskDelay(1);
@@ -292,6 +281,10 @@ void loop() {
       MDX.process();
     }
 #endif
+    else if ((ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) &&
+             ND::canPlay && !ND::isPaused) {
+      processZMusic();
+    }
     ndFile.processPendingPlayRequest();
     input.inputHandler();
   }

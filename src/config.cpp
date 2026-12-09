@@ -218,9 +218,9 @@ void NDConfig::init() {
                    0,
                    "動作モード",
                    "Mode",
-                   {"プレーヤー", "シリアル"},
-                   {"Player", "Serial"},
-                   {MODE_PLAYER, MODE_SERIAL}});
+                   {"プレーヤー", "シリアル", "MIDI"},
+                   {"Player", "Serial", "MIDI"},
+                   {MODE_PLAYER, MODE_SERIAL, MODE_MIDI}});
 
   preferences.begin("NanoDrive");
 }
@@ -249,9 +249,13 @@ void NDConfig::saveCfgNow() {
   applyCfg();
 }
 
+static const char* nodePathKey() {
+  return ND::currentMode == MODE_MIDI ? "midi_node_path" : "node_path";
+}
+
 // 最後に開いたノード保存
 void NDConfig::saveNodePath(const String& nodePath) {
-  preferences.putString("node_path", nodePath);
+  preferences.putString(nodePathKey(), nodePath);
   // Serial.printf("save: node_path %s\n", nodePath.c_str());
 }
 
@@ -301,7 +305,7 @@ void NDConfig::loadCfg() {
 
 // 最後に開いたノード取得
 String NDConfig::loadNodePath() {
-  return preferences.getString("node_path");
+  return preferences.getString(nodePathKey());
 }
 
 tLastView NDConfig::loadLastView() {

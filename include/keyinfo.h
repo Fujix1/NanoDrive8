@@ -46,4 +46,6 @@ class keyboard {
 
 extern keyboard KeyBoard;
 
+u8_t ym2151VisualLevel(uint32_t pitch, uint32_t totalLevels);
+
 #endif

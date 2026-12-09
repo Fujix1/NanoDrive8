@@ -1,5 +1,7 @@
 #include "input.h"
 
+#include "otg.h"
+
 #include <atomic>
 
 #include <Adafruit_TCA8418.h>
@@ -234,6 +236,9 @@ static void dispatchEncoderStep(int8_t direction) {
         ndFile.filePlay(direction > 0 ? 1 : -1);
       }
       break;
+    case ViewMode::Midi:
+      ndFile.filePlay(direction > 0 ? 1 : -1);
+      break;
     case ViewMode::Config:
     case ViewMode::Browser:
       sendEventToQueue(direction > 0 ? event::Down : event::Up);
@@ -410,6 +415,7 @@ static void postKey(int key) {
 // キーリピートタイマーハンドラ
 static void hKeyRepeat(TimerHandle_t) {
   if (activeKey < 0) return;
+  if (activeKey == btn10 && disp.currentView == ViewMode::Midi) return;
 
   if (keyRepeatState == KeyRepeatState::Waiting) {
     postKey(activeKey);
@@ -564,6 +570,9 @@ void eventLoop(void* pvPrams) {
           playerWindow.eventHandler(event);
           break;
         }
+        case ViewMode::Midi:
+          if (event == event::Option) cfgWindow.show();
+          break;
         case ViewMode::Config: {
           cfgWindow.eventHandler(event);
           break;
@@ -763,6 +772,19 @@ void Input::inputHandler() {
           sendEventToQueue(event::EncClick);
           break;
       }
+      break;
+    }
+    case ViewMode::Midi: {
+      if (key == btn10) {
+        const otg_status_t status = MIDI.status();
+        if (status.playback == OTG_PLAYBACK_PLAYING) {
+          MIDI.pause();
+        } else if (status.outputReady) {
+          ndFile.filePlay(0);
+        }
+      }
+      if (key == btn60) MIDI.reset();
+      if (key == btn20) sendEventToQueue(event::Option);
       break;
     }
     case ViewMode::Config: {  // 設定ウィンドウのとき

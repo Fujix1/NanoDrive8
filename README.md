@@ -7,8 +7,13 @@
 
 Nano Drive 8 は、USB 電源だけで動くコンパクトな FM 音源 + ADPCM 音源再生キットです。MDX, VGM, VGZ フォーマットに対応しています。また、PC や Mac などから USB Serial で制御したり、MIDI キーボードで演奏することができます。
 
+ファームウェア v1.2 より Z-MUISC v2 の ZMS, ZMD を試験サポートしています。
+
 NanoDrive 8 is an MDX/VGM music player powered by an ESP32-S3 microcontroller. You can play files directly from an SD card, send music data from a PC, Mac, or Linux computer using
 various tools, and connect MIDI devices. It’s designed to play music from systems such as those equipped with the YM2151 FM sound chip and OKI MSM6258 ADPCM chip, as well as arcade machines.
+
+From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supported.
+
 
 ### ハードウェア構成 / Hardware
 
@@ -22,6 +27,9 @@ various tools, and connect MIDI devices. It’s designed to play music from syst
 - VGZ: 解凍した VGM ファイルが 6MB まで / Original decompressed vgm is up to 6 MB
 - MDX: 256KB
 - PDX: 1.2MB (これより大きいものは missing と表示されます)
+- ZMS: 256KB
+- ZMD: 256KB
+- ZPD: 1.2MB (これより大きいものは missing と表示されます)
 
 ### 設定オプション
 
@@ -155,6 +163,9 @@ https://github.com/yosshin4004/portable_mdx
 
 また、`src/okim6258.cpp` および `include/okim6258.h` には MAME の`okim6258` 実装に由来するロジックが含まれています。LZEXE 由来の展開ロジックを使用する箇所は、Fabrice Bellard 氏による MIT ライセンスのLZEXE オリジナルソースコードを根拠としています。これらはファイル内の表記および [license.txt](license.txt) の通知に従ってください。
 
+ZMD v2 の再生実装は、Z-MUSIC SYSTEM v2.08（`kg68k/zmusic2`）の仕様とドライバの動作を参照しています。原版 Z-MUSIC SYSTEM および `src/zmusic/zmusic.c` に収録した既定 FM 音色データの著作権は、西川善司（ZENJI SOFT、© 1991, 1992, 1993, 1994）に帰属します。
+検証に使う原版のソースとマニュアルは `reference/zmusic2/` に収録しています。取得元は `kg68k/zmusic2` の `652c77abb323d9f849037cade848c22f4494edd3` です。利用条件は同ディレクトリの `README.md` を参照してください。
+
 その他の外部ライブラリ、フォント、および帰属表示については [license.txt](license.txt) を参照してください。
 
 ## マニュアル / Manual
@@ -182,6 +193,9 @@ Reference repository:
 https://github.com/yosshin4004/portable_mdx
 
 Some other files include code derived from third-party BSD/MIT-compatible sources. For example, `src/okim6258.cpp` and `include/okim6258.h` include logic derived from MAME's `okim6258` implementation and carry their own attribution notices. LZEXE-derived decompression logic, where used, is based on Fabrice Bellard's MIT-licensed original LZEXE source code.
+
+The ZMD v2 player references the Z-MUSIC SYSTEM v2.08 format and driver behavior (`kg68k/zmusic2`). The original Z-MUSIC SYSTEM and the default FM voice data included in `src/zmusic/zmusic.c` are copyright © 1991, 1992, 1993, 1994 Zenji Nishikawa (ZENJI SOFT).
+The reference sources and manuals under `reference/zmusic2/` come from `kg68k/zmusic2` at commit `652c77abb323d9f849037cade848c22f4494edd3`. See the upstream `README.md` in that directory for the terms of use.
 
 Third-party libraries, fonts, and attribution notices used by this project are listed in [license.txt](license.txt).
 

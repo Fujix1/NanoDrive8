@@ -33,7 +33,7 @@ typedef enum {
 } tFadeout;
 typedef enum { AMP_0 = 0, AMP_3 = 3, AMP_6 = 6, AMP_9 = 9 } tAmp;
 typedef enum { TRANDOM_NO, TRANDOM_FOLDER, TRANDOM_ALL } tRandom;
-typedef enum { MODE_PLAYER, MODE_SERIAL } tMode;
+typedef enum { MODE_PLAYER, MODE_SERIAL, MODE_MIDI } tMode;
 typedef enum { TPAN_NORMAL, TPAN_INVERT } tCfgPan;
 typedef enum { LAST_VIEW_PLAYER = 0, LAST_VIEW_VISUAL = 1 } tLastView;  // 最後開いていたウィンドウ
 typedef enum {

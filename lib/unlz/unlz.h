@@ -27,6 +27,9 @@ const char* resultText(Result result);
 bool looksLikeContainer(const uint8_t* src, size_t srcSize);
 bool findStreamOffset(const uint8_t* src, size_t srcSize, size_t searchStart, size_t* streamOffset);
 DecodeResult decode(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t dstCapacity);
+bool hasHlzdHeader(const uint8_t* src, size_t srcSize);
+size_t hlzdSize(const uint8_t* src, size_t srcSize);
+DecodeResult decodeHlzd(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t dstCapacity);
 
 }  // namespace unlz
 

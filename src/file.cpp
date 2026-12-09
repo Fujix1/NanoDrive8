@@ -11,12 +11,17 @@
 #include <PNGdec.h>
 #include <cJSON.h>
 #include <dirent.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <unistd.h>
 
+#include "leds.h"
 #include "mdx.h"
 #include "okim6258.h"
+#include "otg.h"
+#include "sjis.h"
 #include "unlz.h"
+#include "zmusic.h"
 
 // Arduino-ESP32 caps the SD data clock at 25 MHz after 400 kHz initialization.
 static constexpr uint32_t kSdDriverClockLimitHz = 25000000;
@@ -307,16 +312,64 @@ bool initCache(String path) {
 
 //-------------------------------------------------------------------------
 
-bool NDFile::init() {
-  // セマフォ作成
-  spFileOpen = xSemaphoreCreateBinary();
-  xSemaphoreGive(spFileOpen);
+const MidiPlayer MIDI{};
 
+// SMF text has no encoding marker. Prefer UTF-8, then use the existing CP932 decoder.
+static size_t validUtf8Prefix(const uint8_t* text, size_t size) {
+  size_t offset = 0;
+  while (offset < size) {
+    const uint8_t lead = text[offset];
+    size_t length = 1;
+    if (lead >= 0x80) {
+      if (lead < 0xC2 || lead > 0xF4) break;
+      length = lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+      if (size - offset < length) break;
+      const uint8_t second = text[offset + 1];
+      if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0) ||
+          (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second >= 0x90)) break;
+
+      size_t continuation = 1;
+      while (continuation < length && (text[offset + continuation] & 0xC0) == 0x80) {
+        ++continuation;
+      }
+      if (continuation != length) break;
+    }
+    offset += length;
+  }
+  return offset;
+}
+
+extern "C" void otg_decode_title(const uint8_t* text, size_t length, char* dest, size_t capacity) {
+  String converted;
+  if (validUtf8Prefix(text, length) != length) {
+    const size_t inputLength = std::min(length, capacity - 1);
+    converted = sjisToUtf8(std::vector<uint8_t>(text, text + inputLength));
+    text = reinterpret_cast<const uint8_t*>(converted.c_str());
+    length = converted.length();
+  }
+
+  const size_t size = validUtf8Prefix(text, std::min(length, capacity - 1));
+  for (size_t i = 0; i < size; ++i) {
+    dest[i] = text[i] < 0x20 || text[i] == 0x7F ? ' ' : static_cast<char>(text[i]);
+  }
+  dest[size] = '\0';
+}
+
+static bool beginSdCard() {
+  return SD.begin(SD_CS, SPI_SD, kSdTransferClockHz, kSdMountPath);
+}
+
+extern "C" const char* otg_mount_sd(void) {
+  SPI_SD.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS);
+  return beginSdCard() ? kSdMountPath : nullptr;
+}
+
+bool NDFile::mountSD() {
   // SD用 SPI開始
   SPI_SD.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS);
   int n = 0;
   lcd.print("Checking SD card");
-  while (!SD.begin(SD_CS, SPI_SD, kSdTransferClockHz, kSdMountPath)) {  // SD マウント試行
+  while (!beginSdCard()) {  // SD マウント試行
     vTaskDelay(200);
     n++;
     lcd.print(".");
@@ -346,6 +399,14 @@ bool NDFile::init() {
   uint64_t cardSize = SD.cardSize() / (1024 * 1024);
   lcd.printf("- Size: %llu MB\n", cardSize);
   vTaskDelay(100);
+  return true;
+}
+
+bool NDFile::init() {
+  // セマフォ作成
+  spFileOpen = xSemaphoreCreateBinary();
+  xSemaphoreGive(spFileOpen);
+  if (!mountSD()) return false;
 
   // メモリ確保
   psramInit();  // ALWAYS CALL THIS BEFORE USING THE PSRAM
@@ -385,9 +446,11 @@ bool NDFile::init() {
 
 //----------------------------------------------------------------------
 // ファイル開いてPSRAMに配置
-FileFormat NDFile::readFile(String path) {
+FileFormat NDFile::readFile(String path, bool* unassignedMml, bool* hlzd) {
   int n = 0;
   size = 0;
+  if (unassignedMml) *unassignedMml = false;
+  if (hlzd) *hlzd = false;
   MDX.isLZX = false;
   Serial.printf("readFile: %s\n", path.c_str());
 
@@ -396,6 +459,60 @@ FileFormat NDFile::readFile(String path) {
     showError("ERROR: Failed to open file.\n" + path);
     hFile.close();
     return FileFormat::Unknown;
+  }
+
+  const char* ext = strrchr(path.c_str(), '.');
+  const bool isZms = ext && strcasecmp(ext, ".zms") == 0;
+  const bool isZmd = ext && strcasecmp(ext, ".zmd") == 0;
+  if (!isZms && !isZmd) invalidateZMusicPcmCache();
+  if (isZms) {
+    size_t sourceSize = hFile.size();
+    // 曲が変わってもZPDと展開済みPCMを再利用できるように、変換用バッファは別に取る。
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> source(
+        sourceSize && sourceSize <= MAX_ZPD_SIZE
+            ? static_cast<uint8_t*>(heap_caps_malloc(sourceSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
+            : nullptr,
+        heap_caps_free);
+    if (!source || hFile.read(source.get(), sourceSize) != sourceSize) {
+      hFile.close();
+      showError("ERROR: Failed to read ZMS source.\n" + path);
+      return FileFormat::Unknown;
+    }
+    hFile.close();
+    const bool compressed = unlz::hasHlzdHeader(source.get(), sourceSize);
+    if (compressed) {
+      const size_t expandedSize = unlz::hlzdSize(source.get(), sourceSize);
+      if (!expandedSize || expandedSize > MAX_ZPD_SIZE) {
+        showError("ERROR: Invalid or oversized HLZD ZMS.\n" + path);
+        return FileFormat::Unknown;
+      }
+      decltype(source) expanded(
+          static_cast<uint8_t*>(heap_caps_malloc(expandedSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+          heap_caps_free);
+      if (!expanded) {
+        showError("ERROR: Failed to allocate PSRAM for HLZD ZMS.\n" + path);
+        return FileFormat::Unknown;
+      }
+      const auto result = unlz::decodeHlzd(source.get(), sourceSize, expanded.get(), expandedSize);
+      if (result.result != unlz::Result::Ok) {
+        showError("ERROR: Failed to decode HLZD ZMS.\n" +
+                  String(unlz::resultText(result.result)) + "\n" + path);
+        return FileFormat::Unknown;
+      }
+      source.swap(expanded);
+      sourceSize = result.bytesWritten;
+    }
+    unsigned errorLine;
+    const char* reason;
+    size = compileZms(source.get(), sourceSize, data, MAX_ZMD_SIZE, errorLine, reason, unassignedMml);
+    if (!size) {
+      showError("ZMS2 line " + String(errorLine) + ": " + String(reason) + "\n" + path);
+      return FileFormat::Unknown;
+    }
+    accessMode = ACCESS_PSRAM;
+    if (hlzd) *hlzd = compressed;
+    Serial.printf("ZMS2 compiled: %u -> %u bytes\n", static_cast<unsigned>(sourceSize), size);
+    return FileFormat::ZMS2;
   }
 
   // ヘッダチェック
@@ -408,6 +525,27 @@ FileFormat NDFile::readFile(String path) {
 
   bool isVgm = (header[0] == 'V' && header[1] == 'g' && header[2] == 'm' && header[3] == ' ');
   bool isGz = (header[0] == 0x1F && header[1] == 0x8B);
+
+  if (isZmd) {
+    const size_t fileSize = hFile.size();
+    if (fileSize > MAX_ZMD_SIZE) {
+      showError("ERROR: The ZMD file is too large.\nMax file size is " + String(MAX_ZMD_SIZE) +
+                ".\n" + path);
+    } else if (!hFile.seek(0) || hFile.read(data, fileSize) != fileSize) {
+      showError("ERROR: Invalid ZMD file.\n" + path);
+    } else {
+      const bool zmd3 = zmusic_has_zmd3_header(data, fileSize);
+      if (zmd3 || zmusic_is_zmd2_file(data, fileSize)) {
+        accessMode = ACCESS_PSRAM;
+        size = fileSize;
+        hFile.close();
+        return zmd3 ? FileFormat::ZMD3 : FileFormat::ZMD2;
+      }
+      showError("ERROR: Invalid ZMD file.\n" + path);
+    }
+    hFile.close();
+    return FileFormat::Unknown;
+  }
 
   if (!isVgm && !isGz) {  // MDX のとき
     if (hFile.size() > MAX_MDX_SIZE) {
@@ -728,6 +866,56 @@ u32_t NDFile::readPDX(String name) {
 }
 
 //----------------------------------------------------------------------
+static esp_err_t loadMidiNode(Node* node, const String& path, bool play) {
+  const int fileIndex = fileTree.getFileIndexInParent(node);
+  const uint32_t number = fileIndex >= 0 ? fileIndex + 1 : 0;
+  const uint32_t count = node->parent ? node->parent->fileCount : 0;
+  return play ? MIDI.play(path.c_str(), number, count) : MIDI.open(path.c_str(), number, count);
+}
+
+// 起動時の曲選択を復元する。
+void NDFile::restoreSelection() {
+  String savedNodePath = ndConfig.loadNodePath();
+  Node* savedNode = fileTree.findNodeByPath(savedNodePath);
+  Node* firstDir = fileTree.getNextDirNode(fileTree.getRoot());
+  Node* firstFile = firstDir ? fileTree.getNextFileNode(firstDir, false) : nullptr;
+  currentNode = firstFile;
+
+  switch (ndConfig.get(CFG_HISTORY)) {
+    case HISTORY_FOLDER: {
+      if (savedNode) {
+        Node* savedDir = (savedNode->type == NODE_TYPE_DIR) ? savedNode : savedNode->parent;
+        if (savedDir && savedDir != fileTree.getRoot()) {
+          Node* savedFirstFile = fileTree.getNextFileNode(savedDir, false);
+          if (savedFirstFile) {
+            currentNode = savedFirstFile;
+          }
+        }
+      }
+      break;
+    }
+    case HISTORY_FILE: {
+      if (savedNode) {
+        if (savedNode->type == NODE_TYPE_FILE) {
+          currentNode = savedNode;
+        } else {
+          Node* firstFile = fileTree.getNextFileNode(savedNode, false);
+          if (firstFile) {
+            currentNode = firstFile;
+          }
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (ND::currentMode == MODE_MIDI && currentNode) {
+    loadMidiNode(currentNode, fileTree.getFullPath(currentNode), false);
+  }
+}
+
 // ディレクトリ内の 次曲再生。マイナスは前の曲
 // 戻り値: 成功/不成功
 bool NDFile::filePlay(int count) {
@@ -762,7 +950,7 @@ bool NDFile::filePlay(int count) {
   if (!targetFile) {
     return false;
   }
-  return _playNode(targetFile);
+  return _playNode(targetFile, count != 0);
 }
 
 //----------------------------------------------------------------------
@@ -975,13 +1163,24 @@ Node* NDFile::_advanceRandomState(RandomSequenceState& state, int count) {
   return target;
 }
 
-bool NDFile::_playNode(Node* node) {
+bool NDFile::_playNode(Node* node, bool restartMidi) {
   if (!node || node->type != NODE_TYPE_FILE) return false;
 
   Node* prevNode = currentNode;
   currentNode = node;
+  const String path = fileTree.getFullPath(node);
+  if (ND::currentMode == MODE_MIDI) {
+    // 新しい曲のヘッダを描けるまで、切り替え途中の状態を画面に出さない。
+    lockDrawing();
+    if (restartMidi || prevNode != node) MIDI.reset();
+    const bool opened = loadMidiNode(node, path, true) == ESP_OK;
+    unlockDrawing();
+
+    if (opened) ndConfig.saveNodePath(path);
+    return opened;
+  }
   browserWindow.onCurrentNodeChanged(prevNode, currentNode);
-  return openFile(fileTree.getFullPath(currentNode));
+  return openFile(path);
 }
 
 bool NDFile::_playRandomFile(int count) {
@@ -992,7 +1191,7 @@ bool NDFile::_playRandomFile(int count) {
   }
 
   if (count == 0) {
-    return _playNode(currentNode);
+    return _playNode(currentNode, false);
   }
 
   int currentIndex = fileTree.getFileIndexInParent(currentNode);
@@ -1015,7 +1214,7 @@ bool NDFile::_playRandomAll(int count) {
   }
 
   if (count == 0) {
-    return _playNode(currentNode);
+    return _playNode(currentNode, false);
   }
 
   int currentIndex = fileTree.getGlobalFileIndex(currentNode);
@@ -1205,6 +1404,33 @@ int NDFile::getLoadingVolumeCorrectionDb() const {
   return loadingVolumeCorrectionDb.load(std::memory_order_acquire);
 }
 
+static String zmdDisplayTitle(const char* filename) {
+  size_t length;
+  const uint8_t* comment = zmusic_comment(&length);
+  if (!comment) return String(filename);
+
+  // 長いコメントで表示用スプライトが大きくなりすぎないようにする。
+  constexpr size_t maxTitleBytes = 256;
+  const size_t limit = std::min(length, maxTitleBytes);
+  std::vector<uint8_t> text;
+  text.reserve(limit);
+  for (size_t i = 0; i < limit;) {
+    const uint8_t c = comment[i++];
+    if ((c >= 0x81 && c <= 0x9f) || (c >= 0xe0 && c <= 0xfc)) {
+      if (i == limit) break;
+      text.push_back(c);
+      text.push_back(comment[i++]);
+    } else if (c <= ' ' || c == 0x7f) {
+      if (!text.empty() && text.back() != ' ') text.push_back(' ');
+    } else {
+      text.push_back(c);
+    }
+  }
+  String title = sjisToUtf8(text);
+  title.trim();
+  return title.isEmpty() ? String(filename) : title;
+}
+
 //----------------------------------------------------------------------
 // パスでファイルを開く
 // 戻り値: 成功/不成功
@@ -1234,12 +1460,16 @@ bool NDFile::openFile(String path) {
     return false;
   }
 
+  Leds.resetBeat();
+  okim6258.pausePcmProducerForLoad();
   FM.reset();
   ndConfig.flushLastView();
 
   const int8_t folderVolume = getFolderVolume(_getCurrentDirNode());
   loadingVolumeCorrectionDb.store(folderVolume, std::memory_order_release);
-  ND::fileFormat = readFile(path);
+  bool unassignedMml;
+  bool zmsHlzd;
+  ND::fileFormat = readFile(path, &unassignedMml, &zmsHlzd);
 
   if (ND::fileFormat != FileFormat::MDX) {  // MDX->VGM->MDXのとき PDX 上書きされるので
     pdxName = "";
@@ -1247,6 +1477,7 @@ bool NDFile::openFile(String path) {
     pdxSize = 0;
   }
 
+  bool openedWithoutPlayback = false;
   switch (ND::fileFormat) {
     case FileFormat::VGM: {
       ND::canPlay = vgm.ready();
@@ -1260,6 +1491,78 @@ bool NDFile::openFile(String path) {
       ND::canPlay = MDX.ready();
       // ready()中のADPCM無音送信から、通常再生のISR許可へ引き継いだ。
       MDX.adpcmWarmupActive = false;
+      break;
+    }
+    case FileFormat::ZMS2:
+    case FileFormat::ZMD2: {
+      ND::setX68kClocks();
+      ND::resetX68kSound();
+      nju72342.panSetPan(PAN_CENTER);
+      const ZMusicLoadResult result = prepareZMusic(data, size);
+      if (result == ZMUSIC_INVALID) {
+        showError("ERROR: Invalid or unsupported ZMD2 data.\n" + path);
+        break;
+      }
+      bool playable = result == ZMUSIC_READY;
+      const String folder = fileTree.getFullPath(currentNode->parent);
+      bool zpdHlzd = false;
+      const String sampleFile = result == ZMUSIC_TIMING_DATA
+                                    ? String()
+                                    : prepareZMusicPcm(folder, playable, zpdHlzd);
+      const bool hlzd = zmsHlzd || zpdHlzd;
+      openedWithoutPlayback = !playable;
+      const bool soundEffect = !zmusic_has_zmd_header(data, size);
+      const bool voiceBank = result == ZMUSIC_VOICE_BANK;
+      const char* statusEn = voiceBank ? "Voice bank" : playable ? "" : "No FM tracks";
+      const char* statusJa = voiceBank ? "音色定義ファイル" : playable ? "" : "FM トラックなし";
+      if (result == ZMUSIC_PCM_BANK) {
+        statusEn = "PCM bank";
+        statusJa = "PCM定義ファイル";
+      } else if (result == ZMUSIC_CONTROL_DATA) {
+        statusEn = "Control data";
+        statusJa = "制御データ";
+      } else if (result == ZMUSIC_TIMING_DATA) {
+        statusEn = "Timing data";
+        statusJa = "タイミングデータ";
+      }
+      String midiDevices;
+      if (soundEffect) {
+        statusEn = "Sound effect data";
+        statusJa = "効果音データ";
+      } else if (unassignedMml) {
+        statusEn = statusJa = "CH割り当てなしMML";
+      } else {
+        for (unsigned i = 0; const char* name = zmusic_midi_device_name(i); ++i) {
+          if (i) midiDevices += " / ";
+          midiDevices += name;
+        }
+        if (!midiDevices.isEmpty()) statusEn = statusJa = midiDevices.c_str();
+      }
+      const String title = zmdDisplayTitle(currentNode->name);
+      const String filename(currentNode->name);
+      const u32_t number = fileTree.getFileIndexInParent(currentNode) + 1;
+      String authorEn = hlzd ? "HLZD" : statusEn;
+      String authorJa = hlzd ? "HLZD" : statusJa;
+      if (hlzd && *statusEn) authorEn += String(", ") + statusEn;
+      if (hlzd && *statusJa) authorJa += String(", ") + statusJa;
+      playerWindow.updateDisp({title, title, filename, filename, folder, folder, authorEn, authorJa,
+                               sampleFile,
+                               ND::chipNames[0], ND::chipNames[1],
+                               FORMAT_LABEL[(int)ND::fileFormat], 0, number,
+                               static_cast<u32_t>(currentNode->parent->fileCount), hlzd});
+      warmupZMusicPcm();
+      ND::canPlay = playable;
+      break;
+    }
+    case FileFormat::ZMD3: {
+      const String filename(currentNode->name);
+      const String folder = fileTree.getFullPath(currentNode->parent);
+      const u32_t number = fileTree.getFileIndexInParent(currentNode) + 1;
+      playerWindow.updateDisp({filename, filename, filename, filename, folder, folder,
+                               "Not implemented", "未実装", "", "", "",
+                               FORMAT_LABEL[(int)FileFormat::ZMD3], 0, number,
+                               static_cast<u32_t>(currentNode->parent->fileCount), false});
+      openedWithoutPlayback = true;
       break;
     }
     case FileFormat::Unknown: {
@@ -1293,7 +1596,7 @@ bool NDFile::openFile(String path) {
     }
   }
 
-  return ND::canPlay;
+  return ND::canPlay || openedWithoutPlayback;
 }
 
 //----------------------------------------------------------------------
@@ -1547,9 +1850,14 @@ bool FileTree::_isTargetFile(const char* filename) {
   const char* ext = strrchr(filename, '.');
   if (!ext) return false;
   // 大文字小文字を区別せずに比較
+  if (ND::currentMode == MODE_MIDI) {
+    return strcasecmp(ext, ".mid") == 0 || strcasecmp(ext, ".midi") == 0;
+  }
   if (strcasecmp(ext, ".vgm") == 0) return true;
   if (strcasecmp(ext, ".vgz") == 0) return true;
   if (strcasecmp(ext, ".mdx") == 0) return true;
+  if (strcasecmp(ext, ".zmd") == 0) return true;
+  if (strcasecmp(ext, ".zms") == 0) return true;
   return false;
 }
 
@@ -1768,7 +2076,8 @@ Node* FileTree::getPrevDirNode(Node* node) {
   }
 
   if (!node || node == _rootNode) {
-    return _findLastPlayableDirFrom(_findLastRootDir());
+    Node* lastDir = _findLastPlayableDirFrom(_findLastRootDir());
+    return lastDir ? lastDir : (_isPlayableDir(_rootNode) ? _rootNode : nullptr);
   }
 
   Node* cursor = node;

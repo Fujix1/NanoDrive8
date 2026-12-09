@@ -1,0 +1,684 @@
+#include "otg.h"
+
+#include "qtma.h"
+#include "smf.h"
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <usb/usb_helpers.h>
+#include <usb/usb_host.h>
+
+extern const char* otg_mount_sd(void);
+extern void otg_decode_title(const uint8_t* text, size_t length, char* dest, size_t capacity);
+
+enum { MIDI_CACHE_SIZE = 256 * 1024, MIDI_PATH_CAPACITY = 512 };
+
+typedef struct {
+  const uint8_t* data;
+  size_t size;
+  bool quickTime;
+  char title[OTG_TITLE_CAPACITY];
+} MidiFile;
+
+typedef struct {
+  otg_status_t status;
+  MidiFile file;
+  uint8_t* cache;
+  char cachePath[MIDI_PATH_CAPACITY];
+  char title[OTG_TITLE_CAPACITY];
+  uint32_t trackNumber;
+  uint32_t trackCount;
+  bool quickTime;
+  esp_err_t fileError;
+  bool loading;
+  smf_player_t player;
+  smf_event_t event;
+  smf_result_t next;
+  int64_t startedAt;
+
+  usb_transfer_t* transfer;
+  uint16_t packetSize;
+  bool outputReady;
+  bool pending;
+  bool submitted;
+  int64_t lastSubmit;
+
+  bool sentMidi;
+  bool sysexOpen;
+  bool finishSysex;
+  uint8_t silenceChannel;
+} Midi;
+
+enum { MIDI_CHANNELS = 16 };
+static Midi midi = {
+    .status = {.state = OTG_STATE_STARTING},
+    .startedAt = -1,
+    .silenceChannel = MIDI_CHANNELS,
+};
+static StaticSemaphore_t midiLockStorage;
+static SemaphoreHandle_t midiLock;
+
+static SemaphoreHandle_t lockMidi(void) {
+  SemaphoreHandle_t lock = __atomic_load_n(&midiLock, __ATOMIC_ACQUIRE);
+  if (lock != NULL) xSemaphoreTake(lock, portMAX_DELAY);
+  return lock;
+}
+
+static void requestSilence(Midi* self, bool finishSysex) {
+  self->finishSysex = finishSysex && self->sysexOpen;
+  if (self->sentMidi) {
+    self->silenceChannel = 0;
+    self->sentMidi = false;
+  }
+}
+
+static void rewindMidi(Midi* self) {
+  self->startedAt = -1;
+  self->status.positionUs = 0;
+  self->status.playback = OTG_PLAYBACK_UNAVAILABLE;
+  if (self->file.data == NULL) return;
+
+  // The file header and first event were checked when it was opened.
+  smf_start(&self->player, self->file.data, self->file.size);
+  self->next = smf_next(&self->player, &self->event);
+  if (self->outputReady) self->status.playback = OTG_PLAYBACK_READY;
+}
+
+static esp_err_t openMidi(MidiFile* file) {
+  smf_player_t player;
+  smf_event_t event = {0};
+  if (!smf_start(&player, file->data, file->size)) return ESP_ERR_INVALID_RESPONSE;
+  const uint8_t* text;
+  const size_t length = smf_read_title(&player, &text);
+  if (length > 0) {
+    char title[OTG_TITLE_CAPACITY];
+    otg_decode_title(text, length, title, sizeof(title));
+    if (title[0] != '\0') strcpy(file->title, title);
+  }
+
+  const smf_result_t next = smf_next(&player, &event);
+  if (next == SMF_INVALID) return ESP_ERR_INVALID_RESPONSE;
+
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return ESP_ERR_INVALID_STATE;
+  requestSilence(&midi, false);
+  midi.file = *file;
+  midi.player = player;
+  midi.event = event;
+  midi.next = next;
+  midi.startedAt = -1;
+  midi.status.positionUs = 0;
+  midi.status.playback = midi.outputReady ? OTG_PLAYBACK_READY : OTG_PLAYBACK_UNAVAILABLE;
+  xSemaphoreGive(lock);
+  return ESP_OK;
+}
+
+static void playMidi(Midi* self) {
+  if (!self->outputReady || self->file.data == NULL ||
+      self->status.playback == OTG_PLAYBACK_PLAYING) return;
+  if (self->status.playback == OTG_PLAYBACK_DONE || self->status.playback == OTG_PLAYBACK_ERROR) {
+    requestSilence(self, false);
+    rewindMidi(self);
+  }
+  self->status.playback = OTG_PLAYBACK_PLAYING;
+}
+
+static void pauseMidi(Midi* self) {
+  if (self->status.playback != OTG_PLAYBACK_PLAYING) return;
+
+  if (self->startedAt >= 0) self->status.positionUs = esp_timer_get_time() - self->startedAt;
+  self->startedAt = -1;
+  self->status.playback = OTG_PLAYBACK_PAUSED;
+  requestSilence(self, true);
+}
+
+static void publishStatus(otg_status_t status) {
+  SemaphoreHandle_t lock = lockMidi();
+  midi.status = status;
+  xSemaphoreGive(lock);
+}
+
+typedef struct {
+  usb_device_handle_t device;
+  bool detached;
+  bool scanRequested;
+} DeviceEvents;
+
+static void onDeviceEvent(const usb_host_client_event_msg_t* event, void* arg) {
+  DeviceEvents* events = arg;
+  if (event->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
+    events->scanRequested = true;
+  } else if (event->event == USB_HOST_CLIENT_EVENT_DEV_GONE &&
+             events->device == event->dev_gone.dev_hdl) {
+    events->detached = true;
+    SemaphoreHandle_t lock = lockMidi();
+    midi.outputReady = false;
+    midi.status = (otg_status_t){.state = OTG_STATE_DETACHED};
+    xSemaphoreGive(lock);
+  }
+}
+
+static void pumpHost(usb_host_client_handle_t client, TickType_t waitTicks) {
+  uint32_t eventFlags = 0;
+  usb_host_lib_handle_events(waitTicks, &eventFlags);
+  usb_host_client_handle_events(client, 0);
+}
+
+typedef struct {
+  uint8_t interfaceNumber;
+  uint8_t endpoint;
+  uint16_t packetSize;
+} MidiOutput;
+
+static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* connected,
+                                  MidiOutput* output) {
+  const usb_config_desc_t* config = NULL;
+  const esp_err_t error = usb_host_get_active_config_descriptor(device, &config);
+  if (error != ESP_OK) return error;
+
+  const bool isUmOne = connected->vendorId == 0x0582 && connected->productId == 0x012A;
+  bool hasMidiInterface = false;
+  bool hasMidiIn = false;
+  for (int number = 0; number < config->bNumInterfaces; ++number) {
+    int offset = 0;
+    // USB MIDI 2.0 devices expose their MIDI 1.0 compatibility interface at alternate 0.
+    const usb_intf_desc_t* interface = usb_parse_interface_descriptor(config, number, 0, &offset);
+    if (interface == NULL) continue;
+    const bool midiStreaming =
+        interface->bInterfaceClass == USB_CLASS_AUDIO && interface->bInterfaceSubClass == 0x03;
+    // UM-ONE (0582:012A) uses USB-MIDI packets on interface 0 in vendor mode.
+    if (!midiStreaming && !(isUmOne && number == 0)) continue;
+
+    hasMidiInterface = true;
+    for (int i = 0; i < interface->bNumEndpoints; ++i) {
+      int endpointOffset = offset;
+      const usb_ep_desc_t* endpoint =
+          usb_parse_endpoint_descriptor_by_index(interface, i, config->wTotalLength, &endpointOffset);
+      if (endpoint == NULL) break;
+      const uint8_t type = USB_EP_DESC_GET_XFERTYPE(endpoint);
+      const uint16_t packetSize = USB_EP_DESC_GET_MPS(endpoint);
+      if ((type != USB_TRANSFER_TYPE_BULK && type != USB_TRANSFER_TYPE_INTR) ||
+          USB_EP_DESC_GET_EP_NUM(endpoint) == 0 || packetSize < 4) {
+        continue;
+      }
+      if (USB_EP_DESC_GET_EP_DIR(endpoint)) {
+        hasMidiIn = true;
+      } else if (output->endpoint == 0) {
+        output->interfaceNumber = interface->bInterfaceNumber;
+        output->endpoint = endpoint->bEndpointAddress;
+        output->packetSize = packetSize;
+      }
+    }
+  }
+
+  if (output->endpoint != 0) {
+    connected->device = hasMidiIn ? OTG_DEVICE_MIDI_IN_OUT : OTG_DEVICE_MIDI_OUT;
+  } else if (hasMidiIn) {
+    connected->device = OTG_DEVICE_MIDI_IN;
+  } else {
+    connected->device = hasMidiInterface ? OTG_DEVICE_MIDI_NO_OUT : OTG_DEVICE_OTHER;
+  }
+  return ESP_OK;
+}
+
+static void onTransferComplete(usb_transfer_t* completed) {
+  Midi* self = completed->context;
+  self->pending = false;
+}
+
+static esp_err_t initTransfer(Midi* self, usb_device_handle_t device, const MidiOutput* port) {
+  const esp_err_t result = usb_host_transfer_alloc(port->packetSize, 0, &self->transfer);
+  if (result != ESP_OK) return result;
+
+  self->packetSize = port->packetSize;
+  self->transfer->device_handle = device;
+  self->transfer->bEndpointAddress = port->endpoint;
+  self->transfer->context = self;
+  self->transfer->callback = onTransferComplete;
+  return ESP_OK;
+}
+
+static bool submitTransfer(Midi* self, int bytes, int64_t now) {
+  self->transfer->num_bytes = bytes;
+  self->pending = usb_host_transfer_submit(self->transfer) == ESP_OK;
+  self->submitted = self->pending;
+  self->lastSubmit = now;
+  return self->pending;
+}
+
+static void cancelTransfer(Midi* self) {
+  if (!self->pending) return;
+  usb_transfer_t* transfer = self->transfer;
+  usb_host_endpoint_halt(transfer->device_handle, transfer->bEndpointAddress);
+  usb_host_endpoint_flush(transfer->device_handle, transfer->bEndpointAddress);
+}
+
+static void appendPacket(Midi* self, int* bytes, uint8_t cin, uint8_t a, uint8_t b, uint8_t c) {
+  uint8_t* packet = self->transfer->data_buffer + *bytes;
+  packet[0] = cin;  // USB-MIDI cable 0.
+  packet[1] = a;
+  packet[2] = b;
+  packet[3] = c;
+  *bytes += 4;
+}
+
+static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
+  int bytes = 0;
+  while (self->next == SMF_EVENT && self->event.timeUs <= elapsed && bytes + 4 <= self->packetSize) {
+    const smf_event_t* event = &self->event;
+    appendPacket(self, &bytes, event->cin, event->bytes[0], event->bytes[1], event->bytes[2]);
+    if (event->cin == 0x04) self->sysexOpen = true;
+    if (event->cin >= 0x05 && event->cin <= 0x07) self->sysexOpen = false;
+    self->next = smf_next(&self->player, &self->event);
+    if (sysexOnly && !self->sysexOpen) break;
+  }
+  return bytes;
+}
+
+static int packSilence(Midi* self) {
+  int bytes = 0;
+  if (self->sysexOpen) {
+    appendPacket(self, &bytes, 0x05, 0xF7, 0, 0);
+    self->sysexOpen = false;
+  }
+  while (self->silenceChannel < MIDI_CHANNELS && bytes + 4 <= self->packetSize) {
+    appendPacket(self, &bytes, 0x0B, 0xB0 | self->silenceChannel, 120, 0);
+    ++self->silenceChannel;
+  }
+  return bytes;
+}
+
+static bool serviceMidi(Midi* self, int64_t now) {
+  if (self->pending) return now - self->lastSubmit < 1000000;
+  if (self->submitted) {
+    self->submitted = false;
+    if (self->transfer->status != USB_TRANSFER_STATUS_COMPLETED ||
+        self->transfer->actual_num_bytes != self->transfer->num_bytes) return false;
+  }
+
+  if (self->finishSysex && self->sysexOpen && self->next == SMF_EVENT) {
+    // Finish an already-started SysEx before sending channel controls on pause.
+    const int bytes = packEvents(self, self->event.timeUs, true);
+    return submitTransfer(self, bytes, now);
+  }
+  self->finishSysex = false;
+
+  if (self->silenceChannel < MIDI_CHANNELS) {
+    return submitTransfer(self, packSilence(self), now);
+  }
+
+  if (self->status.playback != OTG_PLAYBACK_PLAYING) return true;
+  if (self->next == SMF_INVALID) {
+    self->cachePath[0] = '\0';
+    self->status.positionUs = 0;
+    self->status.playback = OTG_PLAYBACK_ERROR;
+    requestSilence(self, false);
+    return true;
+  }
+
+  if (self->startedAt < 0) self->startedAt = now - (int64_t)self->status.positionUs;
+  self->status.positionUs = now - self->startedAt;
+  const int bytes = packEvents(self, self->status.positionUs, false);
+  if (bytes > 0) {
+    self->sentMidi = true;
+    return submitTransfer(self, bytes, now);
+  }
+  if (self->next == SMF_END && self->event.timeUs <= self->status.positionUs) {
+    self->status.positionUs = self->event.timeUs;
+    self->status.playback = OTG_PLAYBACK_DONE;
+  }
+  return true;
+}
+
+static bool recoverMidiOutput(Midi* self, usb_host_client_handle_t client,
+                              const DeviceEvents* events) {
+  usb_transfer_t* transfer = self->transfer;
+  usb_host_endpoint_halt(transfer->device_handle, transfer->bEndpointAddress);
+  if (usb_host_endpoint_flush(transfer->device_handle, transfer->bEndpointAddress) != ESP_OK) {
+    return false;
+  }
+  do {
+    pumpHost(client, self->pending ? pdMS_TO_TICKS(20) : 0);
+  } while (self->pending);
+  if (events->detached ||
+      usb_host_endpoint_clear(transfer->device_handle, transfer->bEndpointAddress) != ESP_OK) {
+    return false;
+  }
+
+  SemaphoreHandle_t lock = lockMidi();
+  self->submitted = false;
+  self->finishSysex = false;
+  self->silenceChannel = MIDI_CHANNELS;
+  self->sentMidi = true;  // Stop leftover notes when playback is requested again.
+  self->outputReady = true;
+  self->status.error = ESP_OK;
+  self->status.playback = OTG_PLAYBACK_ERROR;
+  xSemaphoreGive(lock);
+  return true;
+}
+
+static void releaseMidiInterface(usb_host_client_handle_t client, usb_device_handle_t device,
+                                 uint8_t interfaceNumber) {
+  // The host can still be finishing endpoint callbacks after a disconnect.
+  while (usb_host_interface_release(client, device, interfaceNumber) == ESP_ERR_INVALID_STATE) {
+    pumpHost(client, pdMS_TO_TICKS(20));
+  }
+}
+
+static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_device_handle_t device,
+                          const DeviceEvents* events, const MidiOutput* port,
+                          otg_status_t connected) {
+  connected.error = usb_host_interface_claim(client, device, port->interfaceNumber, 0);
+  if (connected.error != ESP_OK) {
+    publishStatus(connected);
+    return;
+  }
+
+  connected.error = initTransfer(self, device, port);
+  if (connected.error != ESP_OK) {
+    releaseMidiInterface(client, device, port->interfaceNumber);
+    publishStatus(connected);
+    return;
+  }
+
+  SemaphoreHandle_t lock = lockMidi();
+  self->outputReady = true;
+  self->status = connected;
+  rewindMidi(self);
+  xSemaphoreGive(lock);
+
+  while (!events->detached) {
+    lock = lockMidi();
+    const bool ok = serviceMidi(self, esp_timer_get_time());
+    const bool active = self->pending || self->silenceChannel < MIDI_CHANNELS ||
+                        self->status.playback == OTG_PLAYBACK_PLAYING;
+    if (!ok) {
+      self->outputReady = false;
+      self->status.error = ESP_FAIL;
+      rewindMidi(self);
+      self->status.playback = OTG_PLAYBACK_ERROR;
+    }
+    xSemaphoreGive(lock);
+    if (!ok) {
+      if (!recoverMidiOutput(self, client, events)) break;
+      continue;
+    }
+
+    pumpHost(client, active ? 0 : pdMS_TO_TICKS(20));
+    if (active) vTaskDelay(1);
+  }
+
+  // Drain the cancellation callback before freeing the transfer and USB interface.
+  while (self->pending) {
+    cancelTransfer(self);
+    pumpHost(client, pdMS_TO_TICKS(20));
+  }
+  usb_host_transfer_free(self->transfer);
+  releaseMidiInterface(client, device, port->interfaceNumber);
+  lock = lockMidi();
+  self->transfer = NULL;
+  self->submitted = false;
+  self->sentMidi = false;
+  self->sysexOpen = false;
+  self->finishSysex = false;
+  self->silenceChannel = MIDI_CHANNELS;
+  xSemaphoreGive(lock);
+}
+
+static usb_device_handle_t openPresentDevice(usb_host_client_handle_t client) {
+  uint8_t addresses[127];  // USB addresses are 1 through 127.
+  int count = 0;
+  if (usb_host_device_addr_list_fill(sizeof(addresses), addresses, &count) != ESP_OK) return NULL;
+  for (int i = 0; i < count; ++i) {
+    usb_device_handle_t device = NULL;
+    if (usb_host_device_open(client, addresses[i], &device) == ESP_OK) return device;
+  }
+  return NULL;
+}
+
+static esp_err_t runHost(void) {
+  usb_host_config_t hostConfig = {0};
+  hostConfig.skip_phy_setup = false;
+  esp_err_t result = usb_host_install(&hostConfig);
+  if (result != ESP_OK) return result;
+
+  DeviceEvents events = {0};
+  usb_host_client_config_t clientConfig = {0};
+  clientConfig.max_num_event_msg = 4;
+  clientConfig.async.client_event_callback = onDeviceEvent;
+  clientConfig.async.callback_arg = &events;
+  usb_host_client_handle_t client = NULL;
+  result = usb_host_client_register(&clientConfig, &client);
+  if (result != ESP_OK) {
+    usb_host_uninstall();
+    return result;
+  }
+
+  publishStatus((otg_status_t){.state = OTG_STATE_WAITING});
+  int64_t nextScan = 0;
+  while (true) {
+    pumpHost(client, pdMS_TO_TICKS(20));
+
+    if (events.detached) {
+      if (usb_host_device_close(client, events.device) == ESP_OK) {
+        events.device = NULL;
+        events.detached = false;
+        events.scanRequested = true;
+      }
+      // Give the host another event pass to finish freeing the previous device.
+      continue;
+    }
+
+    if (events.device != NULL) continue;
+    const int64_t now = esp_timer_get_time();
+    if (!events.scanRequested && now < nextScan) continue;
+    events.scanRequested = false;
+    nextScan = now + 100000;
+
+    // Retry transient open failures and find devices even without another NEW_DEV.
+    const usb_device_handle_t device = openPresentDevice(client);
+    if (device == NULL) continue;
+    events.device = device;
+
+    const usb_device_desc_t* descriptor = NULL;
+    otg_status_t connected = {.state = OTG_STATE_CONNECTED};
+    connected.error = usb_host_get_device_descriptor(device, &descriptor);
+    MidiOutput output = {0};
+    if (connected.error == ESP_OK) {
+      connected.vendorId = descriptor->idVendor;
+      connected.productId = descriptor->idProduct;
+      connected.error = identifyMidiPorts(device, &connected, &output);
+    }
+    if (connected.error == ESP_OK && output.endpoint != 0) {
+      useMidiOutput(&midi, client, device, &events, &output, connected);
+    } else {
+      publishStatus(connected);
+    }
+  }
+}
+
+static void hostTask(void* arg) {
+  (void)arg;
+  publishStatus((otg_status_t){.state = OTG_STATE_ERROR, .error = runHost()});
+  vTaskDelete(NULL);
+}
+
+void otg_start(void) {
+  if (__atomic_load_n(&midiLock, __ATOMIC_ACQUIRE) != NULL) return;
+  midi.cache = heap_caps_malloc(MIDI_CACHE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  __atomic_store_n(&midiLock, xSemaphoreCreateMutexStatic(&midiLockStorage), __ATOMIC_RELEASE);
+  if (xTaskCreatePinnedToCore(hostTask, "midiUsbHost", 4096, NULL, 2, NULL, APP_CPU_NUM) !=
+      pdPASS) {
+    publishStatus((otg_status_t){.state = OTG_STATE_ERROR, .error = ESP_ERR_NO_MEM});
+  }
+}
+
+static esp_err_t readMidiFile(const char* path, MidiFile* source) {
+  FILE* file = fopen(path, "rb");
+  if (file == NULL) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+
+  esp_err_t result = ESP_FAIL;
+  if (fseek(file, 0, SEEK_END) == 0) {
+    const long size = ftell(file);
+    if (size > MIDI_CACHE_SIZE) {
+      result = ESP_ERR_INVALID_SIZE;
+    } else if (size >= 0 && size < 14) {
+      result = ESP_ERR_INVALID_RESPONSE;
+    } else if (size >= 14 && fseek(file, 0, SEEK_SET) == 0) {
+      // Stop any parser using the cache before overwriting it. USB sends from its own buffer.
+      SemaphoreHandle_t lock = lockMidi();
+      if (midi.file.data == midi.cache) {
+        requestSilence(&midi, false);
+        midi.file = (MidiFile){0};
+        midi.cachePath[0] = '\0';
+        rewindMidi(&midi);
+      }
+      xSemaphoreGive(lock);
+
+      if (fread(midi.cache, 1, (size_t)size, file) == (size_t)size) {
+        source->data = midi.cache;
+        source->size = (size_t)size;
+        result = ESP_OK;
+        if (memcmp(midi.cache, "MThd", 4) != 0) {
+          result = qtma_to_smf(midi.cache, &source->size, MIDI_CACHE_SIZE, &source->quickTime);
+        }
+        if (result == ESP_OK) result = openMidi(source);
+      }
+    }
+  }
+  fclose(file);
+  return result;
+}
+
+static esp_err_t loadMidiFile(const char* path, bool fromSd, bool play,
+                              uint32_t number, uint32_t count) {
+  if (path == NULL || *path == '\0' || (fromSd && (path[0] != '/' || path[1] == '\0'))) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  MidiFile source = {0};
+  const char* name = strrchr(path, '/');
+  name = name == NULL ? path : name + 1;
+  otg_decode_title((const uint8_t*)name, strlen(name), source.title, sizeof(source.title));
+
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return ESP_ERR_INVALID_STATE;
+  if (midi.loading) {
+    xSemaphoreGive(lock);
+    return ESP_ERR_INVALID_STATE;
+  }
+  midi.loading = true;
+  xSemaphoreGive(lock);
+
+  esp_err_t result = ESP_OK;
+  const char* vfsPath = path;
+  char sdPath[MIDI_PATH_CAPACITY];
+  if (fromSd) {
+    const char* mountPath = otg_mount_sd();
+    if (mountPath == NULL) {
+      result = ESP_ERR_NOT_FOUND;
+    } else {
+      const int length = snprintf(sdPath, sizeof(sdPath), "%s%s", mountPath, path);
+      if (length < 0 || length >= (int)sizeof(sdPath)) result = ESP_ERR_INVALID_SIZE;
+      vfsPath = sdPath;
+    }
+  } else if (strlen(path) >= MIDI_PATH_CAPACITY) {
+    result = ESP_ERR_INVALID_SIZE;
+  }
+
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (result == ESP_OK && midi.cache == NULL) result = ESP_ERR_NO_MEM;
+  if (result == ESP_OK) {
+    if (play && strcmp(vfsPath, midi.cachePath) == 0) {
+      source = midi.file;
+    } else {
+      xSemaphoreGive(lock);
+      result = readMidiFile(vfsPath, &source);
+      xSemaphoreTake(lock, portMAX_DELAY);
+    }
+  }
+
+  if (result == ESP_OK) {
+    strcpy(midi.cachePath, vfsPath);
+    if (play) playMidi(&midi);
+  }
+  memcpy(midi.title, source.title, sizeof(midi.title));
+  midi.trackNumber = number;
+  midi.trackCount = count;
+  midi.quickTime = source.quickTime;
+  midi.fileError = result;
+  midi.loading = false;
+  xSemaphoreGive(lock);
+  return result;
+}
+
+esp_err_t otg_open_file(const char* path) {
+  return loadMidiFile(path, false, false, 0, 0);
+}
+
+esp_err_t otg_open_sd_track(const char* path, uint32_t number, uint32_t count) {
+  return loadMidiFile(path, true, false, number, count);
+}
+
+esp_err_t otg_play_sd_file(const char* path) {
+  return otg_play_sd_track(path, 0, 0);
+}
+
+esp_err_t otg_play_sd_track(const char* path, uint32_t number, uint32_t count) {
+  return loadMidiFile(path, true, true, number, count);
+}
+
+void otg_play(void) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return;
+  playMidi(&midi);
+  xSemaphoreGive(lock);
+}
+
+void otg_pause(void) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return;
+  pauseMidi(&midi);
+  xSemaphoreGive(lock);
+}
+
+void otg_reset(void) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return;
+  requestSilence(&midi, false);
+  rewindMidi(&midi);
+  xSemaphoreGive(lock);
+}
+
+void otg_request_playback(void) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return;
+  if (midi.status.playback == OTG_PLAYBACK_PLAYING) {
+    pauseMidi(&midi);
+  } else {
+    playMidi(&midi);
+  }
+  xSemaphoreGive(lock);
+}
+
+otg_status_t otg_get_status(void) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (lock == NULL) return (otg_status_t){.state = OTG_STATE_STARTING};
+  otg_status_t snapshot = midi.status;
+  snapshot.fileError = midi.fileError;
+  snapshot.outputReady = midi.outputReady;
+  memcpy(snapshot.title, midi.title, sizeof(snapshot.title));
+  snapshot.trackNumber = midi.trackNumber;
+  snapshot.trackCount = midi.trackCount;
+  snapshot.quickTime = midi.quickTime;
+  xSemaphoreGive(lock);
+  return snapshot;
+}

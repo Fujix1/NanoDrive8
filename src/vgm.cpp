@@ -483,7 +483,7 @@ bool VGM::ready() {
   u32_t maxFiles = currentDirNode->fileCount;
   playerWindow.updateDisp({gd3.trackEn, gd3.trackJp, gd3.gameEn, gd3.gameJp, gd3.systemEn,
                            gd3.systemJp, gd3.authorEn, gd3.authorJp, gd3.date, ND::chipNames[0],
-                           ND::chipNames[1], FORMAT_LABEL[(int)ND::fileFormat], 0, n, maxFiles});
+                           ND::chipNames[1], FORMAT_LABEL[(int)ND::fileFormat], 0, n, maxFiles, false});
 
   startTick = micros64() + 1000;
   ND::canPlay = true;  // VGM 開始できる

@@ -41,6 +41,19 @@ void keyboard::set(t_device device, u8_t ch, NoteInfo ni) {
   }
 }
 
+u8_t ym2151VisualLevel(uint32_t pitch, uint32_t totalLevels) {
+  static constexpr u8_t carriers[] = {0x08, 0x08, 0x08, 0x08, 0x0c, 0x0e, 0x0e, 0x0f};
+  const u8_t activeCarriers = (pitch >> 16) & carriers[(pitch >> 24) & 7];
+  u8_t minTl = 127;
+  for (int op = 0; op < 4; ++op) {
+    if (activeCarriers & (1 << op)) {
+      const u8_t tl = (totalLevels >> (8 * op)) & 127;
+      if (tl < minTl) minTl = tl;
+    }
+  }
+  return (127 - minTl) >> 3;
+}
+
 void setKeyboardYM2151ChannelMask(u8_t mask) {
   if (xSemaphoreTake(KeyBoard.keyinfoMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     KeyBoard.ym2151ChannelMask = mask;

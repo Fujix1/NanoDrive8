@@ -23,10 +23,27 @@
 #define OKIM6258_PCM_OUTPUT_QUEUE_SIZE 4
 #define OKIM6258_VGM_OUTPUT_QUEUE_SIZE 1
 
+struct Pcm8Mode {
+  u32_t rateStep;
+  u8_t dataKind;
+};
+
+// 15.625 kHz 出力に対する入力レート (Q16.16) と PCM8A のデータ形式。
+constexpr Pcm8Mode PCM8_MODES[] = {
+    {0x04000, 4}, {0x05555, 4}, {0x08000, 4}, {0x0aaaa, 4}, {0x10000, 4},
+    {0x10000, 5}, {0x10000, 6}, {0x15555, 4}, {0x15555, 5}, {0x15555, 6},
+    {0x20000, 4}, {0x20000, 5}, {0x20000, 6},
+};
+constexpr u8_t PCM8_GAINS[] = {
+    2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80,
+};
+
 class OKIM6258 {
  public:
   void init();
   void decode();
+  void decodeSample(u32_t sourceOffset, u32_t size, u32_t decodedOffset);
+  void pausePcmProducerForLoad();
   u8_t encode(int16_t sample12);
   u8_t encodePair(int16_t sample12a, int16_t sample12b);
   void resetEncodeState();
@@ -54,6 +71,9 @@ class OKIM6258 {
     u8_t adpcmBlockVolume[8];
     u8_t pcmDataKind[8];
     bool hold[8];
+    u32_t zmusicRateStep[8], zmusicRateCounter[8];
+    volatile bool zmusicPcmActive;
+    volatile bool zmusicPcmWarmup;
     volatile u8_t pcmOutputQueue[OKIM6258_PCM_OUTPUT_QUEUE_SIZE];
     volatile u8_t pcmOutputHead;
     volatile u8_t pcmOutputTail;
@@ -102,6 +122,8 @@ class OKIM6258 {
     state.adpcmBits = 4;
     state.pan = 0x00;
     state.isPlaying = false;
+    state.zmusicPcmActive = false;
+    state.zmusicPcmWarmup = false;
     for (int i = 0; i < 8; ++i) {
       state.currentBlockId[i] = -1;
       state.posInBlock[i] = 0;
@@ -112,6 +134,8 @@ class OKIM6258 {
       state.adpcmBlockVolume[i] = 8;
       state.pcmDataKind[i] = 4;
       state.hold[i] = false;
+      state.zmusicRateStep[i] = 0x10000;
+      state.zmusicRateCounter[i] = 0;
     }
     state.cache.clear();
     dataBlocks.clear();

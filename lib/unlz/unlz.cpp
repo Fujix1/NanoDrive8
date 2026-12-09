@@ -93,7 +93,132 @@ DecodeResult makeResult(Result result, size_t bytesWritten, const BitReader& rea
   return {result, bytesWritten, reader.pos};
 }
 
+constexpr size_t HLZD_HEADER_SIZE = 16;
+constexpr size_t HLZD_BLOCK_SIZE = 8192;
+constexpr size_t HLZD_BLOCK_HEADER_SIZE = 6;
+
+unsigned readBe16(const uint8_t* bytes) {
+  return static_cast<unsigned>(bytes[0]) << 8 | bytes[1];
+}
+
+uint32_t readBe32(const uint8_t* bytes) {
+  return static_cast<uint32_t>(readBe16(bytes)) << 16 | readBe16(bytes + 2);
+}
+
+// LZZ v0.57 (NOVA), LZD expansion. Control words are interleaved with payload bytes.
+struct HlzdBlockReader {
+  const uint8_t* next;
+  const uint8_t* end;
+  unsigned control;
+  unsigned bitsLeft;
+  bool truncated;
+
+  unsigned byte() {
+    if (next != end) return *next++;
+    truncated = true;
+    return 0;
+  }
+
+  unsigned bits(unsigned count) {
+    unsigned value = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      if (!bitsLeft) {
+        control = byte() << 8;
+        control |= byte();
+        bitsLeft = 16;
+      }
+      value = (value << 1) | ((control >> --bitsLeft) & 1);
+    }
+    return value;
+  }
+};
+
+Result decodeHlzdBlock(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t size) {
+  HlzdBlockReader in{src, src + srcSize, 0, 0, false};
+  size_t out = 0;
+  for (;;) {
+    if (in.bits(1)) {
+      const unsigned value = in.byte();
+      if (in.truncated) return Result::InputOverrun;
+      if (out == size) return Result::OutputOverrun;
+      dst[out++] = value;
+      continue;
+    }
+
+    const bool longCopy = in.bits(1);
+    int offset = static_cast<int>(in.byte()) - 256;
+    unsigned length = 2;
+    if (longCopy) {
+      offset = offset * 2 + static_cast<int>(in.bits(1));
+      if (!in.bits(1)) {
+        offset -= 512;
+        for (unsigned i = 0; i < 3 && !in.bits(1); ++i)
+          offset = offset * 2 + static_cast<int>(in.bits(1));
+      }
+      length = 3;
+      while (length < 7 && !in.bits(1)) ++length;
+      if (length == 7) {
+        if (in.bits(1)) length += in.bits(1);
+        else length = in.bits(1) ? in.byte() + 17 : in.bits(3) + 9;
+      }
+    } else if (in.bits(1)) {
+      offset = offset * 8 + static_cast<int>(in.bits(3));
+      if (offset == -2048) {
+        if (in.truncated || out != size) return Result::InputOverrun;
+        return Result::Ok;
+      }
+      offset -= 256;
+    }
+    if (in.truncated) return Result::InputOverrun;
+    const Result result = copyFromHistory(dst, size, &out, offset, length);
+    if (result != Result::Ok) return result;
+  }
+}
+
 }  // namespace
+
+bool hasHlzdHeader(const uint8_t* src, size_t srcSize) {
+  return src && srcSize >= 4 && memcmp(src, "HLZD", 4) == 0;
+}
+
+size_t hlzdSize(const uint8_t* src, size_t srcSize) {
+  if (!hasHlzdHeader(src, srcSize) || srcSize < HLZD_HEADER_SIZE ||
+      readBe32(src + 4) != srcSize) return 0;
+  const uint32_t fullBlocks = readBe32(src + 8);
+  const unsigned lastSize = readBe16(src + 14);
+  if (lastSize > HLZD_BLOCK_SIZE || fullBlocks > (SIZE_MAX - lastSize) / HLZD_BLOCK_SIZE)
+    return 0;
+  return static_cast<size_t>(fullBlocks) * HLZD_BLOCK_SIZE + lastSize;
+}
+
+DecodeResult decodeHlzd(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t dstCapacity) {
+  const size_t size = hlzdSize(src, srcSize);
+  if (!size || !dst) return {Result::InvalidArgument, 0, 0};
+  if (size > dstCapacity) return {Result::OutputOverrun, 0, 0};
+  size_t pos = HLZD_HEADER_SIZE;
+  size_t out = 0;
+  while (out < size) {
+    if (srcSize - pos < HLZD_BLOCK_HEADER_SIZE) return {Result::InputOverrun, out, pos};
+    const uint8_t* header = src + pos;
+    const unsigned blockSize = readBe16(header + 2);
+    const size_t remaining = size - out;
+    const size_t decodedSize = remaining < HLZD_BLOCK_SIZE ? remaining : HLZD_BLOCK_SIZE;
+    pos += HLZD_BLOCK_HEADER_SIZE;
+    if (blockSize > srcSize - pos) return {Result::InputOverrun, out, pos};
+    if (header[0] == 0) {
+      if (blockSize != decodedSize) return {Result::InvalidArgument, out, pos};
+      memcpy(dst + out, src + pos, blockSize);
+    } else if (header[0] == 1) {
+      const Result result = decodeHlzdBlock(src + pos, blockSize, dst + out, decodedSize);
+      if (result != Result::Ok) return {result, out, pos};
+    } else {
+      return {Result::InvalidArgument, out, pos};
+    }
+    pos += blockSize;
+    out += decodedSize;
+  }
+  return {Result::Ok, out, pos};
+}
 
 const char* resultText(Result result) {
   switch (result) {

@@ -6,9 +6,12 @@
 #include <cstring>
 
 #include "ndsif.h"
+#include "okim6258.h"
+#include "otg.h"
 #include "pics.h"
 #include "png_renderer.h"
 #include "serialaudio.h"
+#include "zmusic.h"
 
 class ScopedEncoderDisable {
  public:
@@ -98,7 +101,7 @@ static u8_t drawnKeyboardMask = 0;
 static uint16_t drawnKeyboardColor = 0;
 
 static constexpr unsigned long kFontCacheSize =
-    8 * 1024;  // OpenFontRender キャッシュ上限（バイト）
+    16 * 1024;  // OpenFontRender キャッシュ上限（バイト）
 
 static constexpr u8_t kLevelSpriteCount = 16;  // level 0 .. 15
 static constexpr u16_t kLevelSpriteWidth = levelsWidth;
@@ -123,8 +126,12 @@ static constexpr int kVisualVolumeWidth = 45;
 static constexpr int kVisualVolumeY = kVisualTimestampWidth + 3;
 static constexpr int kVisualVolumeLeftShift = 3;
 static constexpr int kVisualTempoY = 86;
-static constexpr int kVisualTempoWidth = 32;
+static constexpr int kVisualTempoWidth = 36;
 static constexpr int kVisualShuffleY = 122;
+
+// 時刻文字列の最大桁数にも収まる幅を取り、3 項目で使い回す。
+static constexpr int kVisualHeaderWorkWidth = 24 * kVisualHeaderFontSize;
+static LGFX_Sprite visualHeaderWork(&lcd);
 
 static constexpr u16_t kLabelSpriteWidth = labels_h39Width;
 static constexpr u16_t kLabelSpriteHeight = labels_h39Height / kLabelSpriteCount;
@@ -226,12 +233,14 @@ static void pushVisualSpriteToLcd(LGFX_Sprite& sprite, int x, int y) {
   sprite.pushSprite(visualX(x, sprite.width()), visualY(y, sprite.height()));
 }
 
-static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer,
-                                 const char* text, Align align, const unsigned char* font,
-                                 size_t fontSize, int leftShift = 0) {
+static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer, const char* text,
+                                 Align align, const unsigned char* font, size_t fontSize,
+                                 int leftShift = 0) {
   if (target.width() == 0) return false;
   target.fillSprite(TFT_BLACK);
   if (text[0] != '\0') {
+    LGFX_Sprite& source = visualHeaderWork;
+    if (source.width() == 0) return false;
     disp.render.loadFont(font, fontSize);
     disp.render.setFontSize(kVisualHeaderFontSize);
     const int width = target.height();
@@ -239,23 +248,23 @@ static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer,
     // 桁数が増えた場合も、隣接する表示領域にかからないよう文字列の幅を収める。
     const int textWidth = static_cast<int>(disp.render.getTextWidth("%s", text));
     const int sourceWidth = std::max(availableWidth, textWidth);
-    LGFX_Sprite source(&lcd);
-    source.setPsram(false);
-    source.createSprite(sourceWidth, kVisualHeaderFontSize);
-    if (source.width() == 0) {
+    if (sourceWidth > source.width()) {
       disp.render.unloadFont();
       return false;
     }
 
     source.fillSprite(TFT_BLACK);
+    // 有効幅で描画を切り抜き、回転時は残りの黒い部分を透過する。
+    source.setClipRect(0, 0, sourceWidth, kVisualHeaderFontSize);
     disp.render.setDrawer(source);
     disp.render.setAlignment(align);
     disp.render.setFontColor(C_MDX_ON, TFT_BLACK);
-    const int cursorX = align == Align::TopCenter ? sourceWidth / 2
+    const int cursorX = align == Align::TopCenter  ? sourceWidth / 2
                         : align == Align::TopRight ? sourceWidth
                                                    : 0;
     disp.render.setCursor(cursorX, 0);
     disp.render.printf("%s", text);
+    source.clearClipRect();
     disp.render.unloadFont();
 
     source.setPivot(sourceWidth / 2.0f, source.height() / 2.0f);
@@ -555,6 +564,8 @@ static Label lblAuthor =
     Label(28, 232, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
 static Label lblSystem =
     Label(28, 210, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
+static Label lblMidiFormat =
+    Label(28, 255, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
 static RotatedLabel lblSongTitle =
     RotatedLabel(133, 0, 268, TFT_WHITE, C_BASEBG, 17, SCROLL_SPEED_TITLE, Align::TopLeft);
 
@@ -862,7 +873,7 @@ void Label::prepareCaption(const String& newCaption) {
     }
 
     _sprite.fillSprite(_bgColor);
-    ofr.printf(renderCaption.c_str());
+    ofr.drawString(renderCaption.c_str(), ofr.getCursorX(), ofr.getCursorY(), _fontColor, _bgColor);
     ofr.unloadFont();
   }
 }
@@ -971,7 +982,7 @@ void RotatedLabel::prepareCaption(const String& newCaption) {
     ofr.setFontColor(_fontColor, _bgColor);
     ofr.setAlignment(Align::TopLeft);
     ofr.setCursor(0, 0);
-    ofr.printf(renderCaption.c_str());
+    ofr.printf("%s", renderCaption.c_str());
     ofr.unloadFont();
 
     const int32_t rotatedHeight = source.width();
@@ -1068,10 +1079,14 @@ static std::atomic<bool> serialFooterPending{false};
 static std::atomic<uint32_t> serialYmClock{4000000};
 static std::atomic<uint32_t> serialOkiClock{8000000};
 static void drawPendingSerialFooter();
+static void updateMidiUsbLabels();
 
 static void dispUpdateWorker() {
   if (ND::currentMode == MODE_SERIAL) drawPendingSerialFooter();
   switch (disp.currentView) {
+    case ViewMode::Midi:
+      updateMidiUsbLabels();
+      break;
     case ViewMode::Player: {  // プレイヤーのとき
       if (xSemaphoreTake(spFrameBuffer, 0) == pdTRUE) {
         lcd.startWrite();
@@ -1096,6 +1111,8 @@ static void dispUpdateWorker() {
         sec = vgm.getCurrentTimeSec();
       } else if (ND::fileFormat == FileFormat::MDX) {
         sec = MDX.getCurrentTimeSec();
+      } else if (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
+        sec = zmusicElapsedSeconds();
       } else {
         return;
       }
@@ -1126,6 +1143,8 @@ static void dispUpdateWorker() {
         sec = vgm.getCurrentTimeSec();
       } else if (ND::fileFormat == FileFormat::MDX) {
         sec = MDX.getCurrentTimeSec();
+      } else if (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
+        sec = zmusicElapsedSeconds();
       } else {
         return;
       }
@@ -1228,11 +1247,15 @@ bool Disp::init() {
 
   // 再描画用セマフォ
   spFrameBuffer = xSemaphoreCreateBinary();
+  if (!spFrameBuffer) return false;
   xSemaphoreGive(spFrameBuffer);
 
   // フレームバッファスプライト作成
-  // frameBuffer.setPsram(true);
-  frameBuffer.createSprite(LCD_W, LCD_H);
+  frameBuffer.setPsram(true);
+  if (!frameBuffer.createSprite(LCD_W, LCD_H)) {
+    Serial.println("ERROR: Failed to allocate display framebuffer.");
+    return false;
+  }
 
   if (!initPNGRenderer()) {
     return false;
@@ -1285,18 +1308,34 @@ Disp disp;
 void PlayerWindow::init() {
 }
 
-void PlayerWindow::drawBG() {  // 背景描画
+static void drawModeBackground() {
   frameBuffer.fillSprite(C_BASEBG);
   frameBuffer.fillRect(0, 0, LCD_W, 19, C_HEADER);
   // frameBuffer.fillRect(0, 75, LCD_W, 125, C_DARK);
   frameBuffer.fillRoundRect(1, 279, LCD_W - 2, 40, 2, C_DARK);
-  if (ND::currentMode == MODE_PLAYER && ND::fileFormat == FileFormat::MDX) {
+}
+
+void PlayerWindow::drawBG() {  // 背景描画
+  drawModeBackground();
+  const bool useMdxIcons = ND::fileFormat == FileFormat::MDX || ND::fileFormat == FileFormat::ZMD2 ||
+                           ND::fileFormat == FileFormat::ZMS2;
+  if (ND::currentMode == MODE_PLAYER && useMdxIcons) {
     frameBuffer.pushImage(7, 210, ICONS_WIDTH, ICONS_HEIGHT, icons_mdx);
   } else {
     frameBuffer.pushImage(7, 210, ICONS_WIDTH, ICONS_HEIGHT, icons_vgm);
   }
   frameBuffer.fillRoundRect(6, 283, 17, 14, 2, C_FOOTER_ACTIVE);
   frameBuffer.fillRoundRect(6, 301, 17, 14, 2, C_FOOTER_ACTIVE);
+}
+
+static void drawFolderTrackCount(uint32_t number, uint32_t count) {
+  if (number == 0 || count == 0) return;
+
+  disp.render.setFontSize(14);
+  disp.render.setFontColor(C_GRAY, C_HEADER);
+  disp.render.setCursor(LCD_W - 3, 4);
+  disp.render.setAlignment(Align::TopRight);
+  disp.render.printf("%02u/%02u", static_cast<unsigned>(number), static_cast<unsigned>(count));
 }
 
 void PlayerWindow::redraw() {  // プレーヤー描画
@@ -1317,7 +1356,7 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   disp.render.setFontSize(16);
   disp.render.setFontColor(C_GRAY, C_BASEBG);
   disp.render.setCursor(27, 255);
-  disp.render.printf(dispData.date.c_str());
+  disp.render.printf("%s", dispData.date.c_str());
 
   // シャッフルアイコン
   if (ndConfig.get(CFG_SHUFFLE) != TRANDOM_NO) {
@@ -1343,13 +1382,8 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   disp.render.setCursor(11, 303);
   disp.render.printf("2");
 
+  drawFolderTrackCount(dispData.no, dispData.maxFiles);
   disp.render.setFontSize(14);
-  if (dispData.no != 0 && dispData.maxFiles != 0) {
-    disp.render.setFontColor(C_GRAY, C_HEADER);
-    disp.render.setCursor(167, 4);
-    disp.render.setAlignment(Align::TopRight);
-    disp.render.printf("%02d/%02d", dispData.no, dispData.maxFiles);
-  }
 
   disp.render.setAlignment(Align::TopCenter);
   disp.render.setFontColor(C_LIGHTGRAY, C_HEADER);
@@ -1359,8 +1393,10 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   disp.render.printf("%s", timestamp);
 
   disp.render.setFontSize(13);
-  if (dispData.type == "MDX") {
-    disp.render.setFontColor(MDX.isLZX ? C_LIME : C_MDX, C_HEADER);  // 圧縮時の文字色
+  if (dispData.compressed) {
+    disp.render.setFontColor(C_LIME, C_HEADER);
+  } else if (dispData.type == "MDX") {
+    disp.render.setFontColor(C_MDX, C_HEADER);
   } else if (ndFile.accessMode == ACCESS_CACHE) {
     disp.render.setFontColor(C_CYAN, C_HEADER);
   } else {
@@ -1473,13 +1509,17 @@ static void drawPendingSerialFooter() {
   xSemaphoreGive(spFrameBuffer);
 }
 
+static void drawUsbModeIcon() {
+  frameBuffer.pushImage(LCD_W - 2 - USB_ICON_WIDTH, 2, USB_ICON_WIDTH, USB_ICON_HEIGHT, usb_icon);
+}
+
 void serialModeDraw() {
   xSemaphoreTake(spFrameBuffer, portMAX_DELAY);
   disp.stopTimerDrawing = true;
   playerWindow.drawBG();
   disp.render.setUseRenderTask(false);
   disp.render.setDrawer(frameBuffer);
-  frameBuffer.pushImage(LCD_W - 2 - USB_ICON_WIDTH, 2, USB_ICON_WIDTH, USB_ICON_HEIGHT, usb_icon);
+  drawUsbModeIcon();
 
   drawSerialModeFooter();
 
@@ -1491,6 +1531,171 @@ void serialModeDraw() {
   disp.render.unloadFont();
   setSerialModeLabels();
 
+  frameBuffer.pushSprite(0, 0);
+  disp.stopTimerDrawing = false;
+  xSemaphoreGive(spFrameBuffer);
+}
+
+static constexpr int kPlaybackTimestampWidth = 50;
+static constexpr int kPlaybackTimestampHeight = 14;
+static constexpr int kPlaybackTimestampX = (LCD_W - kPlaybackTimestampWidth) / 2;
+static constexpr int kPlaybackTimestampY = 4;
+static LGFX_Sprite playbackTimestamp(&lcd);
+
+// Call with spFrameBuffer held.
+static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
+  if (playbackTimestamp.width() == 0) {
+    playbackTimestamp.setPsram(false);
+    playbackTimestamp.createSprite(kPlaybackTimestampWidth, kPlaybackTimestampHeight);
+    if (playbackTimestamp.width() == 0) return false;
+  }
+
+  playbackTimestamp.fillSprite(C_HEADER);
+  if (visible) {
+    char timestamp[24];
+    formatTimestamp(timestamp, sizeof(timestamp), sec);
+    disp.render.setDrawer(playbackTimestamp);
+    disp.render.setAlignment(Align::TopCenter);
+    disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
+    disp.render.setFontSize(14);
+    disp.render.setFontColor(TFT_WHITE);
+    disp.render.setCursor(kPlaybackTimestampWidth / 2, 0);
+    disp.render.printf("%s", timestamp);
+    disp.render.unloadFont();
+  }
+  return true;
+}
+
+static int64_t shownMidiTimestamp = -1;
+
+static void drawMidiHeader(const otg_status_t& status, bool fullRedraw) {
+  const bool showPosition =
+      status.playback == OTG_PLAYBACK_PLAYING || status.playback == OTG_PLAYBACK_PAUSED;
+  const int64_t sec = showPosition ? status.positionUs / 1000000 : 0;
+  if (!fullRedraw && shownMidiTimestamp == sec) return;
+  if (!renderPlaybackTimestamp(sec, true)) return;
+
+  shownMidiTimestamp = sec;
+  constexpr int headerWidth = LCD_W - kPlaybackTimestampX;
+  frameBuffer.fillRect(kPlaybackTimestampX, kPlaybackTimestampY, headerWidth,
+                       kPlaybackTimestampHeight, C_HEADER);
+  playbackTimestamp.pushSprite(&frameBuffer, kPlaybackTimestampX, kPlaybackTimestampY);
+  if (status.trackNumber != 0 && status.trackCount != 0) {
+    disp.render.setDrawer(frameBuffer);
+    disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
+    drawFolderTrackCount(status.trackNumber, status.trackCount);
+    disp.render.unloadFont();
+  }
+  if (!fullRedraw) {
+    lcd.setClipRect(kPlaybackTimestampX, kPlaybackTimestampY, headerWidth,
+                    kPlaybackTimestampHeight);
+    frameBuffer.pushSprite(0, 0);
+    lcd.setClipRect(0, 0, LCD_W, LCD_H);
+  }
+}
+
+static otg_status_t shownMidiUsbStatus;
+
+static void drawMidiUsbLabels(const otg_status_t& status) {
+  const bool isJapanese = ndConfig.get(CFG_LANG) == LANG_JA;
+  const char* connection = isJapanese ? "MIDI未接続" : "MIDI Disconnected";
+  const char* ports = nullptr;
+  if (status.state == OTG_STATE_ERROR || status.error != ESP_OK) {
+    connection = isJapanese ? "接続エラー" : "Connection Error";
+  } else if (status.state == OTG_STATE_CONNECTED) {
+    switch (status.device) {
+      case OTG_DEVICE_MIDI_IN_OUT:
+        ports = isJapanese ? "MIDI IN/OUT あり" : "MIDI IN/OUT Available";
+        break;
+      case OTG_DEVICE_MIDI_OUT:
+        ports = isJapanese ? "MIDI OUT あり" : "MIDI OUT Available";
+        break;
+      case OTG_DEVICE_MIDI_IN:
+        ports = isJapanese ? "MIDI IN あり" : "MIDI IN Available";
+        break;
+      default:
+        break;
+    }
+    if (ports != nullptr) connection = isJapanese ? "MIDI接続中" : "MIDI Connected";
+  }
+
+  const char* playback = "";
+  switch (status.playback) {
+    case OTG_PLAYBACK_PLAYING:
+      playback = isJapanese ? "MIDI 再生中" : "MIDI Playing";
+      break;
+    case OTG_PLAYBACK_PAUSED:
+      playback = isJapanese ? "MIDI 一時停止中" : "MIDI Paused";
+      break;
+    case OTG_PLAYBACK_DONE:
+      playback = isJapanese ? "MIDI 再生完了" : "MIDI Finished";
+      break;
+    case OTG_PLAYBACK_ERROR:
+      playback = isJapanese ? "MIDI 再生エラー" : "MIDI Playback Error";
+      break;
+    default:
+      break;
+  }
+  if (status.fileError != ESP_OK) {
+    playback = isJapanese ? "MIDI 読み込みエラー" : "MIDI Load Error";
+  }
+
+  lblTitle.setCaption(status.title[0] == '\0' ? "--" : status.title);
+  lblGame.setCaption(playback);
+  lblSystem.setCaption(connection);
+  lblAuthor.setCaption(ports == nullptr ? "--" : ports);
+  lblMidiFormat.setCaption(status.quickTime ? (isJapanese ? "QuickTime 形式" : "QuickTime Format")
+                                            : "");
+  shownMidiUsbStatus = status;
+}
+
+static void updateMidiUsbLabels() {
+  if (xSemaphoreTake(spFrameBuffer, 0) != pdTRUE) return;
+
+  if (disp.currentView == ViewMode::Midi) {
+    const otg_status_t status = otg_get_status();
+    const bool labelsChanged = status.state != shownMidiUsbStatus.state ||
+                               status.error != shownMidiUsbStatus.error ||
+                               status.device != shownMidiUsbStatus.device ||
+                               status.playback != shownMidiUsbStatus.playback ||
+                               status.fileError != shownMidiUsbStatus.fileError ||
+                               status.trackNumber != shownMidiUsbStatus.trackNumber ||
+                               status.trackCount != shownMidiUsbStatus.trackCount ||
+                               status.quickTime != shownMidiUsbStatus.quickTime ||
+                               strcmp(status.title, shownMidiUsbStatus.title) != 0;
+    if (labelsChanged) drawMidiUsbLabels(status);
+    drawMidiHeader(status, labelsChanged);
+    if (labelsChanged) {
+      frameBuffer.pushSprite(0, 0);
+    } else {
+      lcd.startWrite();
+      lblTitle.update();
+      lcd.setClipRect(0, 0, LCD_W, LCD_H);
+      lcd.endWrite();
+    }
+  }
+  xSemaphoreGive(spFrameBuffer);
+}
+
+void midiModeShow() {
+  ScopedEncoderDisable encoderGuard;
+  xSemaphoreTake(spFrameBuffer, portMAX_DELAY);
+  disp.currentView = ViewMode::Midi;
+  drawModeBackground();
+
+  disp.render.setUseRenderTask(false);
+  disp.render.setDrawer(frameBuffer);
+  disp.render.setAlignment(Align::TopLeft);
+  disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
+  disp.render.setFontSize(13);
+  disp.render.setFontColor(C_ORANGE, C_HEADER);
+  disp.render.setCursor(4, 4);
+  disp.render.printf("MIDI");
+  disp.render.unloadFont();
+
+  const otg_status_t status = otg_get_status();
+  drawMidiUsbLabels(status);
+  drawMidiHeader(status, true);
   frameBuffer.pushSprite(0, 0);
   disp.stopTimerDrawing = false;
   xSemaphoreGive(spFrameBuffer);
@@ -1511,6 +1716,7 @@ void PlayerWindow::updateDisp(tDispData data) {
   dispData.trackEn = data.trackEn;
   dispData.trackJp = data.trackJp;
   dispData.type = data.type;
+  dispData.compressed = data.compressed;
   dispData.time = 0;
 
   if (disp.currentView == ViewMode::Player) {
@@ -1526,29 +1732,9 @@ void PlayerWindow::updateHeader(int64_t sec, bool visible, uint32_t ticksToWait)
     return;
   }
 
-  if (_sprHeader.width() == 0) {
-    _sprHeader.setPsram(false);
-    _sprHeader.createSprite(50, 14);
-    if (_sprHeader.width() == 0) {
-      xSemaphoreGive(spFrameBuffer);
-      return;
-    }
+  if (renderPlaybackTimestamp(sec, visible)) {
+    playbackTimestamp.pushSprite(kPlaybackTimestampX, kPlaybackTimestampY);
   }
-
-  _sprHeader.fillSprite(C_HEADER);
-  disp.render.setDrawer(_sprHeader);
-  disp.render.setAlignment(Align::TopCenter);
-  disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
-  disp.render.setFontSize(14);
-  disp.render.setFontColor(TFT_WHITE);
-  if (visible) {
-    char timestamp[24];
-    formatTimestamp(timestamp, sizeof(timestamp), sec);
-    disp.render.setCursor(25, 0);
-    disp.render.printf("%s", timestamp);
-  }
-  disp.render.unloadFont();
-  _sprHeader.pushSprite(60, 4);
   xSemaphoreGive(spFrameBuffer);
 }
 
@@ -1721,11 +1907,14 @@ void CFGWindow::eventHandler(event event) {
             playerWindow.show();
           break;
         }
-        if (ndConfig.get(CFG_CONTROL) == CTRL_2) {
+        if (ND::currentMode == MODE_PLAYER && ndConfig.get(CFG_CONTROL) == CTRL_2) {
           visualWindow.show();
           break;
         }
         switch (_returnView) {
+          case ViewMode::Midi:
+            midiModeShow();
+            break;
           case ViewMode::Player:
             playerWindow.show();
             break;
@@ -1796,7 +1985,9 @@ void CFGWindow::eventHandler(event event) {
       }
       case event::Menu: {
         this->close();
-        if (ND::currentMode == MODE_SERIAL) {
+        if (ND::currentMode == MODE_MIDI) {
+          midiModeShow();
+        } else if (ND::currentMode == MODE_SERIAL) {
           playerWindow.show();
         } else {
           browserWindow.show();
@@ -2124,12 +2315,14 @@ void VisualWindow::init() {
   createVisualShuffleIconSprite(_sprShuffleOn, C_MDX_ON);
   createVisualShuffleIconSprite(_sprShuffleOff, C_MDX_OFF);
 
-  _sprTime.setPsram(false);
+  _sprTime.setPsram(true);
   _sprTime.createSprite(kVisualHeaderFontSize, kVisualTimestampWidth);
-  _sprVolumeCorrection.setPsram(false);
+  _sprVolumeCorrection.setPsram(true);
   _sprVolumeCorrection.createSprite(kVisualHeaderFontSize, kVisualVolumeWidth);
-  _sprTempo.setPsram(false);
+  _sprTempo.setPsram(true);
   _sprTempo.createSprite(kVisualHeaderFontSize, kVisualTempoWidth);
+  visualHeaderWork.setPsram(true);
+  visualHeaderWork.createSprite(kVisualHeaderWorkWidth, kVisualHeaderFontSize);
 }
 
 void VisualWindow::drawTimestamp(int64_t sec) {
@@ -2151,15 +2344,21 @@ void VisualWindow::drawTimestamp(int64_t sec, bool toFrameBuffer, bool visible) 
   if (ND::currentMode == MODE_SERIAL) visible = false;
   static constexpr int kTempoHidden = -1;
   static constexpr int kTempoNoteOnly = -2;
-  const int tempoBpm = !visible || ND::fileFormat != FileFormat::MDX
-                           ? kTempoHidden
-                           : (MDX.hasExplicitTempo() ? MDX.getTempoBpm() : kTempoNoteOnly);
+  int tempoBpm = kTempoHidden;
+  if (visible) {
+    if (ND::fileFormat == FileFormat::MDX) {
+      tempoBpm = MDX.hasExplicitTempo() ? MDX.getTempoBpm() : kTempoNoteOnly;
+    } else if (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
+      const uint16_t bpm = zmusicTempoBpm();
+      tempoBpm = bpm ? bpm : kTempoNoteOnly;
+    }
+  }
 
   if (toFrameBuffer || _lastTimestampSec != sec || _lastTimestampVisible != visible) {
     char timestamp[24] = {};
     if (visible) formatTimestamp(timestamp, sizeof(timestamp), sec);
-    if (!drawVisualHeaderText(_sprTime, 0, toFrameBuffer, timestamp, Align::TopRight,
-                              nimbusBold, sizeof(nimbusBold))) {
+    if (!drawVisualHeaderText(_sprTime, 0, toFrameBuffer, timestamp, Align::TopRight, nimbusBold,
+                              sizeof(nimbusBold))) {
       return;
     }
   }
@@ -2277,6 +2476,9 @@ void VisualWindow::update() {
     tPan panSnapshot[16];
     u8_t levelSnapshot[16];
     u8_t noteSnapshot[16];
+    u8_t zMusicPcmKeys[8];
+    const bool isZMusic = ND::currentMode == MODE_PLAYER &&
+                          (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2);
     u8_t ym2151ChannelMaskSnapshot;
     if (xSemaphoreTake(KeyBoard.keyinfoMutex, 0) != pdTRUE) {
       unlockDrawing();
@@ -2285,15 +2487,29 @@ void VisualWindow::update() {
     memcpy(keySnapshot, KeyBoard.keyInfo, sizeof(keySnapshot));
     memcpy(panSnapshot, KeyBoard.trackPan, sizeof(panSnapshot));
     memcpy(levelSnapshot, KeyBoard.trackLevel, sizeof(levelSnapshot));
+    if (isZMusic) memcpy(zMusicPcmKeys, KeyBoard.trackTone + 8, sizeof(zMusicPcmKeys));
     ym2151ChannelMaskSnapshot = KeyBoard.ym2151ChannelMask;
     // Peak meters are latched one-shot values. Clear the sampled source and let the waterfall
     // decay.
     memset(KeyBoard.trackLevel, 0, sizeof(KeyBoard.trackLevel));
     xSemaphoreGive(KeyBoard.keyinfoMutex);
 
+    if (isZMusic) {
+      // PCM8 の自然終了も、再生中のブロック ID を参照して鍵盤に反映する。
+      int sampleIds[8];
+      portENTER_CRITICAL(&okim6258Mux);
+      memcpy(sampleIds, okim6258.state.currentBlockId, sizeof(sampleIds));
+      portEXIT_CRITICAL(&okim6258Mux);
+      for (int ch = 0; ch < 8; ++ch) {
+        const int sample = sampleIds[ch];
+        const int key = sample + 9;
+        keySnapshot[OKIM6258_KEY][ch] =
+            sample >= 0 && sample <= 96 ? NoteInfo{key / 12, key % 12} : NoteInfo{0, 0};
+      }
+    }
+
     if (ND::currentMode == MODE_SERIAL) {
       static const int notes[16] = {1, 2, 3, -1, 4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 0, -1};
-      static const u8_t carriers[8] = {8, 8, 8, 8, 12, 14, 14, 15};
       memset(keySnapshot, 0, sizeof(keySnapshot));
       memset(levelSnapshot, 0, sizeof(levelSnapshot));
       levelSnapshot[8] = SerialAudio::takeMeterLevel();
@@ -2313,18 +2529,14 @@ void VisualWindow::update() {
         }
         panSnapshot[ch] = getYm2151DisplayPan(pan);
         panSnapshot[ch + 8] = PAN_MUTE;  // Raw ADPCM carries no note/channel metadata.
-        for (int op = 0; op < 4; ++op) {
-          if (slots & carriers[pan & 7] & (1 << op)) {
-            const u8_t level = (127 - ((tl >> (8 * op)) & 127)) >> 3;
-            if (level > levelSnapshot[ch]) levelSnapshot[ch] = level;
-          }
-        }
+        levelSnapshot[ch] = ym2151VisualLevel(pitch, tl);
       }
     }
 
     if (ND::currentMode == MODE_SERIAL) {
       panSnapshot[8] = static_cast<tPan>(SerialAudio::displayPan());
-    } else if (ND::fileFormat == FileFormat::VGM || ND::fileFormat == FileFormat::VGZ) {
+    } else if (ND::fileFormat == FileFormat::VGM || ND::fileFormat == FileFormat::VGZ ||
+               ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
       for (int ch = 0; ch < 8; ++ch) {
         const u8_t pan = FM.visualPitch[ch].load(std::memory_order_relaxed) >> 24;
         panSnapshot[ch] = getYm2151DisplayPan(pan);
@@ -2338,11 +2550,13 @@ void VisualWindow::update() {
       }
       noteSnapshot[i] = heldTrackNote[i];
 
-      u8_t okiNote = noteInfoToDisplayNoteNo(OKIM6258_KEY, keySnapshot[OKIM6258_KEY][i]);
-      if (okiNote != 0xff) {
-        heldTrackNote[i + 8] = okiNote;
+      if (isZMusic) {
+        noteSnapshot[i + 8] = zMusicPcmKeys[i];
+      } else {
+        const u8_t okiNote = noteInfoToDisplayNoteNo(OKIM6258_KEY, keySnapshot[OKIM6258_KEY][i]);
+        if (okiNote != 0xff) heldTrackNote[i + 8] = okiNote;
+        noteSnapshot[i + 8] = heldTrackNote[i + 8];
       }
-      noteSnapshot[i + 8] = heldTrackNote[i + 8];
     }
 
     const uint16_t keyColor = static_cast<uint16_t>(ndConfig.get(CFG_KEYON));

@@ -221,7 +221,7 @@ struct Pcm8WorkItem {
   u32_t frac1;
   int32_t gain;
   u8_t pcmDataKind;
-  bool pcm16Is15Khz;
+  bool pcm16AlreadyAligned;
   bool hasSecondSample;
 };
 
@@ -240,14 +240,14 @@ static inline __attribute__((always_inline)) void stopPcm8Channel(OKIM6258::OKIM
 }
 
 static inline __attribute__((always_inline)) int32_t getPcm8Sample(u8_t pcmDataKind,
-                                                                   bool pcm16Is15Khz,
+                                                                   bool pcm16AlreadyAligned,
                                                                    u32_t startPos, u32_t pos) {
   if (pcmDataKind == 5) {
     u32_t bytePos = PDX_OFFSET + startPos + (pos << 1);
     int16_t sample = (int16_t)((ndFile.data[bytePos] << 8) | ndFile.data[bytePos + 1]);
-    // PCM8A F5 (15.625kHz) の16-bit PCMは実データの12-bit振幅を維持する。
-    // F8/F11の高レートPCMは16-bitフルスケールなので、12-bitへ正規化する。
-    if (pcm16Is15Khz) {
+    // MDX の PCM8A F5 (15.625 kHz) は既に12-bitに揃った振幅を維持する。
+    // Z-MUSIC の F5/F8/F11 と MDX の F8/F11 は16-bitから12-bitに揃える。
+    if (pcm16AlreadyAligned) {
       if (sample > 2047) return 2047;
       if (sample < -2048) return -2048;
       return sample;
@@ -256,7 +256,7 @@ static inline __attribute__((always_inline)) int32_t getPcm8Sample(u8_t pcmDataK
   }
   if (pcmDataKind == 6) {
     u32_t bytePos = PDX_OFFSET + startPos + pos;
-    return ((int8_t)ndFile.data[bytePos]) << 4;
+    return (int8_t)ndFile.data[bytePos] * 16;
   }
   // 特定位置のニブルに対応する PCM サンプル取得
   const u32_t sampleIndex = startPos + (pos >> 1);
@@ -265,7 +265,7 @@ static inline __attribute__((always_inline)) int32_t getPcm8Sample(u8_t pcmDataK
 }
 
 static inline __attribute__((always_inline)) int32_t
-interpolatePcm8Sample(u8_t pcmDataKind, bool pcm16Is15Khz, u32_t startPos, u32_t pos, u32_t frac,
+interpolatePcm8Sample(u8_t pcmDataKind, bool pcm16AlreadyAligned, u32_t startPos, u32_t pos, u32_t frac,
                       u32_t sizeSamples, int32_t sample) {
   if (frac == 0) {
     return sample;
@@ -274,7 +274,7 @@ interpolatePcm8Sample(u8_t pcmDataKind, bool pcm16Is15Khz, u32_t startPos, u32_t
   if (nextPos >= sizeSamples) {
     return sample;
   }
-  int32_t nextSample = getPcm8Sample(pcmDataKind, pcm16Is15Khz, startPos, nextPos);
+  int32_t nextSample = getPcm8Sample(pcmDataKind, pcm16AlreadyAligned, startPos, nextPos);
   int32_t delta = nextSample - sample;
   // delta は -4095..4095、frac は 0..65535 なので 32-bit 符号付き乗算に収まる。
   return sample + ((delta * (int32_t)frac) >> 16);
@@ -366,6 +366,7 @@ static u8_t buildPcm8AdpcmByte() {
   OKIM6258::OKIM6258State& state = okim6258.state;
   portENTER_CRITICAL(&okim6258Mux);
   divider = state.divider;
+  const bool zmusic = state.zmusicPcmActive;
   for (int ch = 0; ch < 8; ch++) {
     Pcm8WorkItem& item = work[ch];
     item.blockId = state.currentBlockId[ch];
@@ -397,15 +398,17 @@ static u8_t buildPcm8AdpcmByte() {
     item.posNib0 = pos;
     // オリジナルPCM8の仕様では、単音再生（PCM1）時は音量設定を無視して原音量で出力する。
     // このミキサーは gain=16 が1倍なので、PCM1の再圧縮時は固定してRAW経路と音量を揃える。
-    item.gain = MDX.pcm8 ? (int32_t)state.adpcmBlockVolume[ch] : 16;
+    item.gain = (zmusic || MDX.pcm8) ? (int32_t)state.adpcmBlockVolume[ch] : 16;
 
     MDXTrackState& trk = MDX.tracks[8 + ch];
-    item.pcm16Is15Khz = pcmDataKind == 5 && trk.pcmRateStep == 0x10000;
+    const u32_t rate = zmusic ? state.zmusicRateStep[ch] : trk.pcmRateStep;
+    u32_t& rateCounter = zmusic ? state.zmusicRateCounter[ch] : trk.pcmRateCounter;
+    item.pcm16AlreadyAligned = !zmusic && pcmDataKind == 5 && rate == 0x10000;
 
-    item.frac0 = trk.pcmRateCounter;                   // 進み量
-    u32_t acc = trk.pcmRateCounter + trk.pcmRateStep;  // 進み位置
-    u32_t adv = acc >> 16;                             // 進めるフレーム数
-    trk.pcmRateCounter = acc & 0xFFFF;
+    item.frac0 = rateCounter;
+    u32_t acc = rateCounter + rate;
+    u32_t adv = acc >> 16;
+    rateCounter = acc & 0xFFFF;
 
     u32_t posAfter0 = pos;
     if (adv != 0) {
@@ -423,10 +426,10 @@ static u8_t buildPcm8AdpcmByte() {
     item.posNib1 = posAfter0;
     item.hasSecondSample = true;
 
-    item.frac1 = trk.pcmRateCounter;
-    acc = trk.pcmRateCounter + trk.pcmRateStep;
+    item.frac1 = rateCounter;
+    acc = rateCounter + rate;
     adv = acc >> 16;
-    trk.pcmRateCounter = acc & 0xFFFF;
+    rateCounter = acc & 0xFFFF;
 
     u32_t posAfter1 = posAfter0;
     if (adv != 0) {
@@ -453,14 +456,14 @@ static u8_t buildPcm8AdpcmByte() {
 
     // Q16.16 の小数位相を全て反映して線形補間する。
     if (item.gain != 0) {
-      int32_t s0 = getPcm8Sample(item.pcmDataKind, item.pcm16Is15Khz, item.startPos, item.posNib0);
-      s0 = interpolatePcm8Sample(item.pcmDataKind, item.pcm16Is15Khz, item.startPos, item.posNib0,
+      int32_t s0 = getPcm8Sample(item.pcmDataKind, item.pcm16AlreadyAligned, item.startPos, item.posNib0);
+      s0 = interpolatePcm8Sample(item.pcmDataKind, item.pcm16AlreadyAligned, item.startPos, item.posNib0,
                                  item.frac0, item.sizeSamples, s0);
       mix0 += (s0 * item.gain);
     }
     if (item.hasSecondSample && item.gain != 0) {
-      int32_t s1 = getPcm8Sample(item.pcmDataKind, item.pcm16Is15Khz, item.startPos, item.posNib1);
-      s1 = interpolatePcm8Sample(item.pcmDataKind, item.pcm16Is15Khz, item.startPos, item.posNib1,
+      int32_t s1 = getPcm8Sample(item.pcmDataKind, item.pcm16AlreadyAligned, item.startPos, item.posNib1);
+      s1 = interpolatePcm8Sample(item.pcmDataKind, item.pcm16AlreadyAligned, item.startPos, item.posNib1,
                                  item.frac1, item.sizeSamples, s1);
       mix1 += (s1 * item.gain);
     }
@@ -473,7 +476,7 @@ static u8_t buildPcm8AdpcmByte() {
   mix0 = clampOkiSample12(mix0 >> 4);
   mix1 = clampOkiSample12(mix1 >> 4);
 
-  const bool lowRatePcm1 = !MDX.pcm8 && ND::freq[1] == SI5351_4000;
+  const bool lowRatePcm1 = !zmusic && !MDX.pcm8 && ND::freq[1] == SI5351_4000;
   if (okim6258.state.lowPassEnabled && !lowRatePcm1) {
     // Approximate the X68000 ADPCM output LPF before recompressing the PCM8 mix.
     mix0 = clampOkiSample12(filterPcm8Sample(mix0, divider));
@@ -638,6 +641,10 @@ static void fillVgmOutputQueue() {
 static void fillPcmOutputQueue() {
   OKIM6258::OKIM6258State& state = okim6258.state;
   portENTER_CRITICAL(&okim6258Mux);
+  if (state.pcmProducerPaused) {
+    portEXIT_CRITICAL(&okim6258Mux);
+    return;
+  }
   state.pcmProducerBusy = true;
   portEXIT_CRITICAL(&okim6258Mux);
 
@@ -685,8 +692,12 @@ static void taskPCMEncode(void* pvParameters) {
       continue;
     }
 
-    const bool usePcmEncoder = MDX.pcm8 || okim6258.state.pcm1ReencodeEnabled;
-    if (ND::fileFormat != FileFormat::MDX || !MDX.pdxLoaded || !usePcmEncoder) {
+    const bool useMdxEncoder = ND::fileFormat == FileFormat::MDX && MDX.pdxLoaded &&
+                               (MDX.pcm8 || okim6258.state.pcm1ReencodeEnabled) &&
+                               (ND::canPlay || MDX.adpcmWarmupActive);
+    const bool useZMusicEncoder = okim6258.state.zmusicPcmActive &&
+                                  (ND::canPlay || okim6258.state.zmusicPcmWarmup);
+    if (!useMdxEncoder && !useZMusicEncoder) {
       portENTER_CRITICAL(&okim6258Mux);
       okim6258.state.pcmOutputHead = 0;
       okim6258.state.pcmOutputTail = 0;
@@ -715,7 +726,8 @@ void IRAM_ATTR okim6258_mck_isr(void* arg) {
   // During file load / ready(), shared buffers are being rebuilt.
   // Bail out early until playback is explicitly enabled.
   // MDXのready()中だけは、曲を進めずに無音ADPCMを送って出力を安定させる。
-  const bool allowAdpcmWarmup = ND::fileFormat == FileFormat::MDX && MDX.adpcmWarmupActive;
+  const bool allowAdpcmWarmup = (ND::fileFormat == FileFormat::MDX && MDX.adpcmWarmupActive) ||
+                               okim6258.state.zmusicPcmWarmup;
   if (!ND::canPlay && !allowAdpcmWarmup) {
     return;
   }
@@ -781,11 +793,11 @@ void IRAM_ATTR okim6258_mck_isr(void* arg) {
     } else {
       FM.setOKIM6258dataISR(0x80, 1);  // 送るものがないとき
     }
-  } else if (ND::fileFormat == FileFormat::MDX) {
-    // MDX
-    if (!MDX.pdxLoaded) return;
+  } else if (ND::fileFormat == FileFormat::MDX || okim6258.state.zmusicPcmActive) {
+    const bool zmusic = okim6258.state.zmusicPcmActive;
+    if (!zmusic && !MDX.pdxLoaded) return;
 
-    if (!MDX.pcm8 && !okim6258.state.pcm1ReencodeEnabled) {  // PCM 1ch の従来ADPCM直接送信
+    if (!zmusic && !MDX.pcm8 && !okim6258.state.pcm1ReencodeEnabled) {
       portENTER_CRITICAL_ISR(&okim6258Mux);
       int blockId;
       u32_t currentPos = 0;
@@ -1176,7 +1188,32 @@ bool OKIM6258::isVgmPcmReencodeActive() const {
   return state.vgmPcmReencodeActive;
 }
 
-// ADPCM デコード
+void OKIM6258::pausePcmProducerForLoad() {
+  portENTER_CRITICAL(&okim6258Mux);
+  state.pcmProducerPaused = true;
+  state.zmusicPcmActive = false;
+  state.zmusicPcmWarmup = false;
+  portEXIT_CRITICAL(&okim6258Mux);
+  while (state.pcmProducerBusy) taskYIELD();
+}
+
+void OKIM6258::decodeSample(u32_t sourceOffset, u32_t size, u32_t decodedOffset) {
+  const u8_t* source = ndFile.data + PDX_OFFSET + sourceOffset;
+  u8_t* pcm = ndFile.data + PCM_OFFSET + decodedOffset;
+  int signal = -2;
+  int stepIndex = 0;
+  for (u32_t i = 0; i < size; ++i) {
+    const u8_t byte = source[i];
+    for (int shift = 0; shift <= 4; shift += 4) {
+      applyNibble((byte >> shift) & 15, signal, stepIndex);
+      const u16_t sample = static_cast<u16_t>(signal);
+      *pcm++ = sample & 0xff;
+      *pcm++ = sample >> 8;
+    }
+  }
+}
+
+// PDXのバンクテーブルをたどってADPCMを展開する。
 void OKIM6258::decode() {
   if (ndFile.pdxSize == 0) {
     return;
@@ -1237,52 +1274,12 @@ void OKIM6258::decode() {
       if (outPos64 + outBytes64 > MAX_FILE_SIZE) {
         outBytes64 = MAX_FILE_SIZE - outPos64;
         inSize = (u32_t)(outBytes64 / 4ULL);
-        outBytes64 = (u64_t)inSize * 4ULL;
       }
       if (inSize == 0) {
         continue;
       }
 
-      u32_t outPos = (u32_t)outPos64;
-      const u32_t outEnd = (u32_t)(outPos64 + outBytes64);
-      const u32_t inBase = PDX_OFFSET + startPos;
-
-      int signal = -2;
-      int stepIndex = 0;
-
-      for (u32_t i = 0; i < inSize && outPos < outEnd; i++) {
-        u8_t byte = ndFile.data[inBase + i];
-
-        for (int shift = 0; shift <= 4; shift += 4) {
-          u8_t nib = (byte >> shift) & 0x0f;
-
-          int step = StepTable[stepIndex];
-          int diff = step >> 3;
-          if (nib & 0x01) diff += step >> 2;
-          if (nib & 0x02) diff += step >> 1;
-          if (nib & 0x04) diff += step;
-
-          if (nib & 0x08) {
-            signal -= diff;
-          } else {
-            signal += diff;
-          }
-
-          if (signal > 2047) signal = 2047;
-          if (signal < -2048) signal = -2048;
-
-          stepIndex += IndexShift[nib & 0x07];
-          if (stepIndex < 0) stepIndex = 0;
-          if (stepIndex > 48) stepIndex = 48;
-
-          int16_t sample = (int16_t)signal;
-          if (outPos + 1 >= outEnd) {
-            break;
-          }
-          ndFile.data[outPos++] = (u8_t)(sample & 0xff);
-          ndFile.data[outPos++] = (u8_t)((sample >> 8) & 0xff);
-        }
-      }
+      decodeSample(startPos, inSize, startPos * 4u);
     }
   }
 }

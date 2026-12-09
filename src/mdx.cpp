@@ -19,7 +19,6 @@
 #include "mdx.h"
 
 #include "SI5351.hpp"
-#include "esp_heap_caps.h"
 #include "file.h"
 #include "leds.h"
 #include "okim6258.h"
@@ -34,11 +33,7 @@ extern u64_t lastTick;
 extern u64_t excess;
 
 namespace {
-constexpr u8_t MDX_BEAT_LED = 11;  // P1_3, P1_1 -> pin 9, P1_2 -> pin 10
-constexpr u8_t MDX_BEAT_LED_BRIGHTNESS = 8;
 constexpr u16_t MDX_TICKS_PER_BEAT = 48;
-constexpr u32_t MDX_BEAT_PULSE_US = 80000;
-constexpr u8_t MDX_BEAT_PULSE_TICKS_MAX = 8;
 constexpr size_t MDX_PLAYER_PATH_MAX_CHARACTERS = 64;
 
 String truncateUtf8WithEllipsis(const String& text, size_t maxCharacters) {
@@ -94,10 +89,6 @@ static const u8_t KEYCODETABLE[] = {
 
 static const u8_t FMVOLTABLE[16] = {
     0x2a, 0x28, 0x25, 0x22, 0x20, 0x1d, 0x1a, 0x18, 0x15, 0x12, 0x10, 0x0d, 0x0a, 0x08, 0x05, 0x02,
-};
-
-static const u8_t PCM8VOLTABLE[16] = {
-    2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80,
 };
 
 static const u8_t PCM8TLTABLE[43] = {
@@ -165,33 +156,6 @@ static u8_t calcFmDisplayLevel(u8_t trackNo) {
   }
   return (u8_t)((127 - minCarrierTl) >> 3);
 }
-
-struct Pcm8aMode {
-  u32_t rateStep;
-  u8_t dataKind;
-};
-
-static constexpr u8_t PCM8_DATA_ADPCM = 4;
-static constexpr u8_t PCM8_DATA_PCM16 = 5;
-static constexpr u8_t PCM8_DATA_PCM8 = 6;
-
-// PCM8A 用の入力フォーマットとソースのサンプルレート
-// 15.625kHz にダウンサンプリングして出力
-static const Pcm8aMode PCM8A_MODE_TABLE[13] = {
-    {0x04000, PCM8_DATA_ADPCM},  // F0:  ADPCM,  3.906kHz
-    {0x05555, PCM8_DATA_ADPCM},  // F1:  ADPCM,  5.208kHz
-    {0x08000, PCM8_DATA_ADPCM},  // F2:  ADPCM,  7.812kHz
-    {0x0AAAA, PCM8_DATA_ADPCM},  // F3:  ADPCM, 10.416kHz
-    {0x10000, PCM8_DATA_ADPCM},  // F4:  ADPCM, 15.625kHz
-    {0x10000, PCM8_DATA_PCM16},  // F5:  16bit PCM, 15.625kHz
-    {0x10000, PCM8_DATA_PCM8},   // F6:   8bit PCM, 15.625kHz
-    {0x15555, PCM8_DATA_ADPCM},  // F7:  ADPCM, 20.833kHz
-    {0x15555, PCM8_DATA_PCM16},  // F8:  16bit PCM, 20.833kHz
-    {0x15555, PCM8_DATA_PCM8},   // F9:   8bit PCM, 20.833kHz
-    {0x20000, PCM8_DATA_ADPCM},  // F10: ADPCM, 31.250kHz
-    {0x20000, PCM8_DATA_PCM16},  // F11: 16bit PCM, 31.250kHz
-    {0x20000, PCM8_DATA_PCM8},   // F12:  8bit PCM, 31.250kHz
-};
 
 static void writePitch(int ch, u16_t pitchWord) {
   u16_t d2 = pitchWord;
@@ -357,10 +321,10 @@ static u8_t getPcm8Gain(u8_t vol) {
   if (vol & 0x80) {
     const u8_t tlValue = vol & 0x7f;
     const u8_t level = (tlValue < sizeof(PCM8TLTABLE)) ? PCM8TLTABLE[tlValue] : 0;
-    return PCM8VOLTABLE[level];
+    return PCM8_GAINS[level];
   }
 
-  return PCM8VOLTABLE[vol & 0x0f];
+  return PCM8_GAINS[vol & 0x0f];
 }
 
 //---------------------------------------------------------------------------
@@ -396,13 +360,6 @@ void MDXClass::_setTempo(u8_t tempo) {
 
   // タイマーB周期  TB(ms) = (1024 * (256 - CLKB)) / 4000 (KHz)
   _interval = (1024 * (256 - _tempo)) / 4;
-  u32_t pulseTicks = (MDX_BEAT_PULSE_US + (_interval / 2)) / _interval;
-  if (pulseTicks == 0) {
-    pulseTicks = 1;
-  } else if (pulseTicks > MDX_BEAT_PULSE_TICKS_MAX) {
-    pulseTicks = MDX_BEAT_PULSE_TICKS_MAX;
-  }
-  _beatPulseTicks = (u8_t)pulseTicks;
   // Serial.printf("Tempo byte: %d, Interval: %d us\n", _tempo, _interval);
 }
 
@@ -413,18 +370,6 @@ u16_t MDXClass::getTempoBpm() const {
 
 bool MDXClass::hasExplicitTempo() const {
   return _hasExplicitTempo;
-}
-
-void MDXClass::_updateBeatLed() {
-  if (!Leds.ready()) {
-    return;
-  }
-
-  if ((_beatTickCounter % MDX_TICKS_PER_BEAT) == 0) {
-    Leds.set(MDX_BEAT_LED, MDX_BEAT_LED_BRIGHTNESS);
-  } else if ((_beatTickCounter % MDX_TICKS_PER_BEAT) == _beatPulseTicks) {
-    Leds.set(MDX_BEAT_LED, 0);
-  }
 }
 
 // FM のステート適用
@@ -502,10 +447,7 @@ bool MDXClass::ready() {
   parseDataEnd = ndFile.size;
   fadeoutLengh = -1;
 
-  KeyBoard.reset();
-  okim6258.reset();
-  okim6258.latchAdpcmConfig();
-  FM.setOKIM6258divider(okim6258.state.divider);
+  ND::resetX68kSound();
 
   // ステート初期化
   for (int i = 0; i < 16; i++) {
@@ -523,17 +465,8 @@ bool MDXClass::ready() {
   lastTick = 0;
   excess = 0;
   _nextTick = 0;
-  _beatTickCounter = 0;
 
   _playingTracks = 0;  // トラックプレイ中ビット
-
-  for (int i = 0; i < 8; i++) {
-    FM.setRegisterOPM(0x38 + i, 0, 0);  // LFO位相変調・振幅変調感度設定レジスタ
-  }
-  FM.setRegisterOPM(0x01, 0, 0);     // bit 1 LFO_RESET
-  FM.setRegisterOPM(0x0f, 0, 0);     // ノイズジェネレータ無効
-  FM.setRegisterOPM(0x19, 0, 0);     // 振幅変調深度設定レジスタ
-  FM.setRegisterOPM(0x19, 0x80, 0);  // 位相変調深度設定レジスタ
 
   //  L001e14 = 0;  グローバルな音量オフセット、フェードアウト用未使用
   //  mxdrv: タイマー割り込みはここで開始
@@ -971,13 +904,7 @@ bool MDXClass::ready() {
   }
 
   // 周波数固定
-  ND::freq[0] = SI5351_4000;
-  ND::chipNames.push_back(ND::formatChipName(SI5351_4000, CHIP_YM2151));
-  ND::freq[1] = SI5351_8000;
-  ND::chipNames.push_back(ND::formatChipName(SI5351_8000, CHIP_OKIM6258));
-  SI5351.setFreq(ND::freq[0], 0);
-  SI5351.setFreq(ND::freq[1], 1);
-  SI5351.enableOutputs(true);
+  ND::setX68kClocks();
 
   // 表示更新
   int fileIndex = fileTree.getFileIndexInParent(ndFile.currentNode);
@@ -1009,7 +936,7 @@ bool MDXClass::ready() {
   playerWindow.updateDisp({title, title, String(ndFile.currentNode->name),
                            String(ndFile.currentNode->name), currentDir, currentDir, author, author,
                            pdx, ND::chipNames[0], ND::chipNames[1],
-                           FORMAT_LABEL[(int)ND::fileFormat], 0, n, maxFiles});
+                           FORMAT_LABEL[(int)ND::fileFormat], 0, n, maxFiles, isLZX});
 
   nju72342.panMute();
   ets_delay_us(520);
@@ -1025,14 +952,6 @@ bool MDXClass::ready() {
   // ets_delay_us(2000);
   // nju72342.panUnmute();
   _startTick = millis();
-  if (Leds.ready()) {
-    Leds.set(MDX_BEAT_LED, 0);
-  }
-  Serial.printf("Ready heap - Free %'d, Min free %'d, Largest block %'d\n", ESP.getFreeHeap(),
-                ESP.getMinFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-  Serial.printf("Ready PSRAM - Free %'d, Min free %'d, Largest block %'d\n", ESP.getFreePsram(),
-                heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
-                heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
   return true;
 }
 
@@ -1168,8 +1087,7 @@ void MDXClass::process() {
 }
 
 void MDXClass::processTick() {
-  _updateBeatLed();
-  _beatTickCounter++;
+  Leds.tickBeat(MDX_TICKS_PER_BEAT * 4, _interval);
 
   const bool usePcm8Shadow =
       (MDX_USE_PCM8_SHADOW && pcm8 && pdxLoaded);  // 割り込み時の state を保証する
@@ -1977,11 +1895,11 @@ void MDXClass::processTick() {
               } else {
                 // PCM8A F0..F12
                 // F13以降 (PCM8++) は未対応
-                const u8_t kPcm8aModeCount = sizeof(PCM8A_MODE_TABLE) / sizeof(PCM8A_MODE_TABLE[0]);
+                const u8_t kPcm8aModeCount = sizeof(PCM8_MODES) / sizeof(PCM8_MODES[0]);
                 if (freq >= kPcm8aModeCount) {
                   break;
                 }
-                const Pcm8aMode& mode = PCM8A_MODE_TABLE[freq];
+                const Pcm8Mode& mode = PCM8_MODES[freq];
                 const u8_t dataKind = mode.dataKind;
                 if (dataKind == 5 && tracks[i].pcmDataKind != 5) {
                   Serial.println("16-bit PCM PDX.");
@@ -2266,9 +2184,7 @@ void MDXClass::_endProcedure() {
     nju72342.panMute();
   }
   ND::canPlay = false;
-  if (Leds.ready()) {
-    Leds.set(MDX_BEAT_LED, 0);
-  }
+  Leds.resetBeat();
 
   delay(8);
 

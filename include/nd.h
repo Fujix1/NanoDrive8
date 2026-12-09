@@ -4,7 +4,7 @@
 #ifndef ND_H
 #define ND_H
 
-#define ND_FIRMWARE_VERSION "1.0.10"
+#define ND_FIRMWARE_VERSION "1.1.0b1"
 
 #include <Arduino.h>
 
@@ -47,9 +47,14 @@ enum class FileFormat {
   XGM1,
   XGM2,
   S98,
+  ZMD2,
+  ZMD3,
+  ZMS2,
+  ZMS3,
 };
 
-const std::vector<String> FORMAT_LABEL = {"--", "VGM", "VGZ", "MDX", "XGM1", "XGM2", "S98"};
+const std::vector<String> FORMAT_LABEL = {"--",  "VGM",  "VGZ",  "MDX",  "XGM1", "XGM2",
+                                          "S98", "ZMD2", "ZMD3", "ZMS2", "ZMS3"};
 
 class ND {
  public:
@@ -70,6 +75,8 @@ class ND {
 
   // チップ名のフォーマット
   static String formatChipName(si5351Freq_t freq, t_chip chip);
+  static void resetX68kSound();
+  static void setX68kClocks();
 };
 
 #endif

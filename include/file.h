@@ -30,7 +30,9 @@ enum AccessMode { ACCESS_PSRAM, ACCESS_CACHE };  // アクセスモード PSRAM 
 class NDFile {
  public:
   bool init();
-  FileFormat readFile(String path);
+  bool mountSD();
+  void restoreSelection();
+  FileFormat readFile(String path, bool* unassignedMml = nullptr, bool* hlzd = nullptr);
   bool filePlay(int count);
   bool dirPlay(int count);
   bool openFile(String path);
@@ -120,7 +122,7 @@ class NDFile {
   RandomSequenceState _allFileRandomState;
 
   Node* _getCurrentDirNode() const;
-  bool _playNode(Node* node);
+  bool _playNode(Node* node, bool restartMidi = true);
   bool _playRandomFile(int count);
   bool _playRandomAll(int count);
   Node* _advanceRandomState(RandomSequenceState& state, int count);
@@ -215,7 +217,7 @@ class FileTree {
   Node* _buildTree(
       const char* path,
       Node* parent);  // 再帰的にディレクトリを走査し、有効なファイルがある場合のみノードを作成
-  bool _isTargetFile(const char* filename);  // 指定されたファイル名が対象（.vgm, .vgz, .mdx）か判定
+  bool _isTargetFile(const char* filename);  // 現在のモードで対象となる拡張子か判定
   char* _ps_strdup(const char* s);           // PSRAM用文字列コピー
   struct Block;
   Block* _block = nullptr;
