@@ -5,9 +5,7 @@
 
 ## Nano Drive 8 とは何？ / What is Nano Drive 8?
 
-Nano Drive 8 は、USB 電源だけで動くコンパクトな FM 音源 + ADPCM 音源再生キットです。MDX, VGM, VGZ フォーマットに対応しています。また、PC や Mac などから USB Serial で制御したり、MIDI キーボードで演奏することができます。
-
-ファームウェア v1.2 より Z-MUISC v2 の ZMS, ZMD を試験サポートしています。
+Nano Drive 8 は、USB 電源だけで動くコンパクトな FM 音源 + ADPCM 音源再生キットです。MDX, VGM, VGZ, ZMS, ZMD フォーマットに対応しています。また、PC や Mac などから USB Serial で制御したり、MIDI キーボードで演奏することができます。
 
 NanoDrive 8 is an MDX/VGM music player powered by an ESP32-S3 microcontroller. You can play files directly from an SD card, send music data from a PC, Mac, or Linux computer using
 various tools, and connect MIDI devices. It’s designed to play music from systems such as those equipped with the YM2151 FM sound chip and OKI MSM6258 ADPCM chip, as well as arcade machines.

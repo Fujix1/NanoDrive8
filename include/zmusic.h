@@ -57,6 +57,7 @@ bool zmusic_enable_pcm(ZMusicPcmOutput output, ZMusicPcmVolume set_volume,
                        ZMusicPcmPlaying is_playing);
 
 enum { ZMUSIC_ZPD_SAMPLES = 512 };
+enum { ZMUSIC_MIN_TEMPO = 20, ZMUSIC_MAX_TEMPO = 5000 };
 typedef struct {
   uint32_t offset, size;
 } ZMusicPcmSample;
