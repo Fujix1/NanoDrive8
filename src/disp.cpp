@@ -109,7 +109,6 @@ static constexpr u16_t kLevelSpriteHeight = 17;
 static constexpr u8_t kNumberSpriteCount = 11;  // "--", 9 .. 0
 static constexpr u16_t kNumberSpriteWidth = numbersWidth;
 static constexpr u16_t kNumberSpriteHeight = 8;
-static constexpr u8_t kLabelSpriteCount = 3;  // PCM8, MDX, VGM
 
 // 負の秒数を -M:SS として表示できるようにする。
 static void formatTimestamp(char* buffer, size_t size, int64_t sec) {
@@ -123,23 +122,24 @@ static void formatTimestamp(char* buffer, size_t size, int64_t sec) {
 static constexpr int kVisualHeaderFontSize = 14;
 static constexpr int kVisualTimestampWidth = 36;
 static constexpr int kVisualVolumeWidth = 37;
-static constexpr int kVisualVolumeY = kVisualTimestampWidth;
-static constexpr int kVisualTempoY = 78;
+static constexpr int kVisualVolumeY = kVisualTimestampWidth - 1;
+static constexpr int kVisualTempoY = 74;
 static constexpr int kVisualTempoWidth = 36;
-static constexpr int kVisualShuffleY = 114;
+static constexpr int kVisualShuffleY = 110;
+static constexpr int kVisualShuffleIconSize = 18;
 
 // 時刻文字列の最大桁数にも収まる幅を取り、3 項目で使い回す。
 static constexpr int kVisualHeaderWorkWidth = 24 * kVisualHeaderFontSize;
 static LGFX_Sprite visualHeaderWork(&lcd);
 
-static constexpr u16_t kLabelSpriteWidth = labels_h39Width;
-static constexpr u16_t kLabelSpriteHeight = labels_h39Height / kLabelSpriteCount;
-static constexpr u16_t kLabelPcm8X = 155;
-static constexpr u16_t kLabelPcm8Y = 144;
-static constexpr u16_t kLabelMdxX = 155;
-static constexpr u16_t kLabelMdxY = 186;
-static constexpr u16_t kLabelVgmX = 155;
-static constexpr u16_t kLabelVgmY = 228;
+// 画像の上からの順序。横向きに表示すると VGM が左端になる。
+enum VisualLabel : u8_t { kLabelPcm8, kLabelZms, kLabelMdx, kLabelVgm, kLabelSpriteCount };
+static constexpr u16_t kLabelSpriteWidth = labelsWidth;
+static constexpr u16_t kLabelSpriteHeight = labelsHeight / kLabelSpriteCount;
+static constexpr u16_t kLabelX = 155;
+static constexpr u16_t kLabelStartY = 132;  // 消灯ラベルの背景画像に合わせる。
+static constexpr u16_t kLabelGap = 2;
+static_assert(labelsHeight % kLabelSpriteCount == 0, "Visual label sheet has incomplete tiles");
 static constexpr u16_t kLevelWaterfallAccelQ8 = 16;         // 落下加速度
 static constexpr u16_t kLevelWaterfallInitialSpeedQ8 = 32;  // 落下開始初速
 static constexpr u8_t kPeakHoldDelayFrames = 10;            // ピークホールドフレーム数
@@ -293,18 +293,16 @@ static void fillVisualRect(LGFX_Sprite& sprite, int x, int y, int w, int h) {
 }
 
 static void createVisualShuffleIconSprite(LGFX_Sprite& target, u16_t color) {
-  static constexpr int kShuffleIconSize = 18;
-
   LGFX_Sprite source(&lcd);
   source.setPsram(false);
-  source.createSprite(kShuffleIconSize, kShuffleIconSize);
+  source.createSprite(kVisualShuffleIconSize, kVisualShuffleIconSize);
   if (source.width() == 0) {
     return;
   }
 
   target.deleteSprite();
   target.setPsram(false);
-  target.createSprite(kShuffleIconSize, kShuffleIconSize);
+  target.createSprite(kVisualShuffleIconSize, kVisualShuffleIconSize);
   if (target.width() == 0) {
     source.deleteSprite();
     return;
@@ -316,15 +314,15 @@ static void createVisualShuffleIconSprite(LGFX_Sprite& target, u16_t color) {
   disp.render.setFontSize(15);
   disp.render.setAlignment(Align::TopCenter);
   disp.render.setFontColor(color, TFT_BLACK);
-  disp.render.setCursor(kShuffleIconSize / 2, 1);
+  disp.render.setCursor(kVisualShuffleIconSize / 2, 1);
   disp.render.printf("丂");
   disp.render.unloadFont();
 
   target.fillSprite(TFT_BLACK);
-  source.setPivot(kShuffleIconSize / 2.0f, kShuffleIconSize / 2.0f);
+  const float center = kVisualShuffleIconSize / 2.0f;
+  source.setPivot(center, center);
   const float angle = kVisualRotate180 ? 90.0f : -90.0f;
-  source.pushRotateZoom(&target, kShuffleIconSize / 2.0f, kShuffleIconSize / 2.0f, angle, 1.0f,
-                        1.0f, TFT_BLACK);
+  source.pushRotateZoom(&target, center, center, angle, 1.0f, 1.0f, TFT_BLACK);
   source.deleteSprite();
 }
 
@@ -407,18 +405,15 @@ static void cutLabelSprite(u8_t labelIndex) {
     return;
   }
 
-  const u16_t* src = &labels_h39[labelIndex * kLabelSpriteWidth * kLabelSpriteHeight];
+  const u16_t* src = &labels[labelIndex * kLabelSpriteWidth * kLabelSpriteHeight];
   copyVisualImage(labelSprite[labelIndex], src, kLabelSpriteWidth, kLabelSpriteHeight);
 }
 
 // ラベルの描画
-static void drawLabelClip(LGFX_Sprite& target, u8_t labelIndex, int x, int y) {
-  if (labelIndex >= kLabelSpriteCount) {
-    return;
-  }
-
-  target.pushImage(visualX(x, kLabelSpriteWidth), visualY(y, kLabelSpriteHeight), kLabelSpriteWidth,
-                   kLabelSpriteHeight, labelSprite[labelIndex]);
+static void drawLabelClip(LGFX_Sprite& target, VisualLabel label) {
+  const int y = kLabelStartY + label * (kLabelSpriteHeight + kLabelGap);
+  target.pushImage(visualX(kLabelX, kLabelSpriteWidth), visualY(y, kLabelSpriteHeight),
+                   kLabelSpriteWidth, kLabelSpriteHeight, labelSprite[label]);
 }
 
 static u8_t getNumberGlyphIndex(char c) {
@@ -2414,13 +2409,26 @@ void VisualWindow::draw() {
   // 他画面の描画と競合しない描画ロック内でPlayer用Labelも先行生成する。
   preparePlayerLabels(playerWindow.dispData);
   pushVisualImage(frameBuffer, 0, 0, keyboardWidth, keyboardHeight, keyboard);
-  if (ND::fileFormat == FileFormat::MDX) {
-    drawLabelClip(frameBuffer, 1, kLabelMdxX, kLabelMdxY);
-    if (MDX.pcm8) {
-      drawLabelClip(frameBuffer, 0, kLabelPcm8X, kLabelPcm8Y);
-    }
-  } else if (ND::fileFormat == FileFormat::VGM || ND::fileFormat == FileFormat::VGZ) {
-    drawLabelClip(frameBuffer, 2, kLabelVgmX, kLabelVgmY);
+  switch (ND::fileFormat) {
+    case FileFormat::VGM:
+    case FileFormat::VGZ:
+      drawLabelClip(frameBuffer, kLabelVgm);
+      break;
+    case FileFormat::MDX:
+      drawLabelClip(frameBuffer, kLabelMdx);
+      if (MDX.pcm8) drawLabelClip(frameBuffer, kLabelPcm8);
+      break;
+    case FileFormat::ZMD2:
+    case FileFormat::ZMS2:
+      drawLabelClip(frameBuffer, kLabelZms);
+      if (okim6258.state.zmusicPcmActive) drawLabelClip(frameBuffer, kLabelPcm8);
+      break;
+    case FileFormat::ZMD3:
+    case FileFormat::ZMS3:
+      drawLabelClip(frameBuffer, kLabelZms);
+      break;
+    default:
+      break;
   }
   // ready中に生成済みなら、ここでは縦向きスプライトの転送だけで済む。
   prepareVisualSongTitle(playerWindow.dispData);
