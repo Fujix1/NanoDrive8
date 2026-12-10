@@ -8,7 +8,7 @@
 namespace {
 constexpr int kTrackCount = 80;
 constexpr int kWholeNoteTicks = 192;
-constexpr int kMissing = -65536;
+constexpr int kMissing = INT32_MIN;
 constexpr int kAdpcmChannel = 8;
 constexpr int kPcm8FirstChannel = 0x8008;
 constexpr int kPcm8SecondChannel = 25;
@@ -102,10 +102,10 @@ struct Input {
     return true;
   }
 
-  int number(bool sameLine = false) {
+  int number(bool sameLine = false, uint32_t limit = UINT16_MAX) {
     uint32_t value;
     bool negative;
-    if (!integer(value, negative, 65535, sameLine)) return kMissing;
+    if (!integer(value, negative, limit, sameLine)) return kMissing;
     return negative ? -static_cast<int>(value) : static_cast<int>(value);
   }
 };
@@ -190,7 +190,7 @@ struct Track {
   int bendDelay = 0;
   int chordDelay = 0;
   int fmMasterVolume = 255;
-  int volumeLevel = 127;
+  int velocityLevel = 127;
   int relativeVolume = 1;
   int relativeVelocity = 1;
   bool midiChannelBase = false;
@@ -217,8 +217,9 @@ struct Track {
     in.spaces(true);
     const bool absolute = in.consume('*');
     const int value = in.number(true);
-    if (value == kMissing && (absolute || digit(in.peek()) || in.peek() == '$')) return 0;
-    if (value != kMissing && !inRange(value, 1, absolute ? 65534 : whole)) return 0;
+    if (value == kMissing && (absolute || digit(in.peek()) || in.peek() == '$')) return kMissing;
+    if (value != kMissing && !inRange(value, absolute ? 0 : 1, absolute ? 65534 : whole))
+      return kMissing;
     const int ticks = value == kMissing ? defaultTicks : absolute ? value : whole / value;
     return durationSuffix(in, ticks, defaultTicks);
   }
@@ -238,15 +239,15 @@ struct Track {
         else if (inRange(extra, 1, direct ? 65534 : whole))
           fraction = direct ? extra : whole / extra;
         else
-          return 0;
+          return kMissing;
       } else {
         break;
       }
       ticks += fraction;
-      if (ticks > 65534) return 0;
+      if (ticks > 65534) return kMissing;
       in.spaces(true);
     }
-    return ticks <= 65534 ? ticks : 0;
+    return ticks <= 65534 ? ticks : kMissing;
   }
 
   int pitch(Input& in, int letter) const {
@@ -282,7 +283,7 @@ struct Track {
     const int next = in.peek();
     if (digit(next) || next == '*' || next == '$' || next == '%') {
       modifiers.gate = duration(in, 0);
-      if (!modifiers.gate) return false;
+      if (modifiers.gate <= 0) return false;
     }
     if (!in.consume(',')) return true;
     in.spaces();
@@ -302,7 +303,7 @@ struct Track {
       velocityEnabled = false;
       return true;
     }
-    int level = velocityCount ? velocities[velocityCount - 1] : volumeLevel;
+    int level = velocityCount ? velocities[velocityCount - 1] : velocityLevel;
     velocityCount = velocityIndex = 0;
     do {
       in.spaces();
@@ -322,7 +323,7 @@ struct Track {
     if (!velocityCount) return false;
     velocityEnabled = velocityCount > 1;
     if (!velocityEnabled) {
-      volumeLevel = level;
+      velocityLevel = level;
       out->bytes({0xb9, static_cast<unsigned>(level)});
     }
     return !out->full;
@@ -359,31 +360,18 @@ struct Track {
     const bool rest = code >= 0x80;
     const bool wait = code == 0xd0;
     if (code < 0) return false;
-    if (!inTuplet && !wait) {
-      Input immediate = in;
-      immediate.spaces(true);
-      if (immediate.consume('*') && immediate.number(true) == 0) {
-        NoteModifiers modifiers;
-        if (!readNoteModifiers(immediate, modifiers)) return false;
-        immediate.spaces();
-        const bool tied = immediate.consume('&');
-        applyNoteVelocity(modifiers, rest);
-        out->bytes({tied ? 0xcdu : 0xadu, static_cast<unsigned>(code)});
-        in = immediate;
-        lastGate = 0;
-        return !out->full;
-      }
-    }
-    int ticks;
-    if (inTuplet) {
-      ticks = nextTupletStep();
-    } else {
-      ticks = duration(in, length);
-    }
+    const int ticks = inTuplet ? nextTupletStep() : duration(in, length);
     NoteModifiers modifiers;
-    if (!ticks || (!wait && !readNoteModifiers(in, modifiers))) return false;
-    const int on = wait ? 0 : modifiers.gate ? modifiers.gate : defaultGate(ticks);
+    if (ticks < 0 || (!wait && !readNoteModifiers(in, modifiers))) return false;
     applyNoteVelocity(modifiers, rest);
+    if (ticks == 0) {
+      in.spaces(true);
+      const bool tied = in.consume('&');
+      out->bytes({tied ? 0xcdu : 0xadu, static_cast<unsigned>(code)});
+      lastGate = 0;
+      return !out->full;
+    }
+    const int on = wait ? 0 : modifiers.gate ? modifiers.gate : defaultGate(ticks);
     wideGate = ticks > 254 || on > 254;
     if (wideGate) {
       out->bytes({0xfe, static_cast<unsigned>(code)});
@@ -429,7 +417,7 @@ struct Track {
                            next == '.' || next == '^';
     if (specified || !explicitLength) {
       ticks = duration(in, length);
-      if (!ticks) return false;
+      if (ticks < 0) return false;
       modifiers.gate = 0;
       explicitLength = specified;
     }
@@ -492,6 +480,7 @@ struct Track {
     wideGate = true;
     const int gateTicks = inTuplet ? (originalStep == 1 ? 0xffff : defaultGate(slideTicks))
                                    : modifiers.gate ? modifiers.gate : gate(in, step);
+    if (gateTicks < 0) return false;
     out->word(gateTicks);
     out->word(portamentoDelay);
     out->word(delta / slideTicks);
@@ -537,7 +526,11 @@ struct Track {
       if (hasStepPrefix && absolute == kMissing) return false;
       if (absolute != kMissing) step = absolute;
     }
-    if (in.consume(',')) chordDelay = in.number();
+    if (in.consume(',')) {
+      in.spaces(true);
+      in.consume('*');
+      chordDelay = in.number(true);
+    }
     if (!inRange(step, 1, 65534) || !inRange(chordDelay, 0, 255) ||
         static_cast<int>(count - 1) * chordDelay >= step) return false;
     if (inTuplet) {
@@ -550,7 +543,9 @@ struct Track {
     out->word(step);
     lastGate = out->pos;
     wideGate = true;
-    out->word(modifiers.gate ? modifiers.gate : gate(in, step));
+    const int gateTicks = modifiers.gate ? modifiers.gate : gate(in, step);
+    if (gateTicks < 0) return false;
+    out->word(gateTicks);
     out->put(chordDelay);
     for (unsigned key : keys) out->put(key);
     return !out->full;
@@ -667,7 +662,8 @@ struct Track {
       if (!inRange(value, 0, 255)) return false;
       out->put(value);
       in.separators();
-    } while (digit(in.peek()) || in.peek() == '$' || in.peek() == '%');
+    } while (digit(in.peek()) || in.peek() == '$' || in.peek() == '%' ||
+             in.peek() == '+' || in.peek() == '-');
     lastGate = 0;
     return !out->full;
   }
@@ -698,13 +694,13 @@ struct Track {
     }
     if (extended && relative) relativeVelocity = n;
     if (extended && (relative || n == kMissing)) {
-      volumeLevel += relativeVelocity;
-      if (volumeLevel < 0) volumeLevel = 0;
-      if (volumeLevel > 127) volumeLevel = 127;
+      velocityLevel += relativeVelocity;
+      if (velocityLevel < 0) velocityLevel = 0;
+      if (velocityLevel > 127) velocityLevel = 127;
     } else if (n != kMissing) {
-      volumeLevel = n;
+      velocityLevel = n;
     }
-    out->bytes({0xb9, static_cast<unsigned>(volumeLevel)});
+    out->bytes({0xb9, static_cast<unsigned>(velocityLevel)});
     return true;
   }
 
@@ -715,7 +711,7 @@ struct Track {
       out->bytes({0xbe, 0});
       return true;
     }
-    int level = volumeLevel;
+    int level = velocityLevel;
     int previous = -1;
     uint8_t levels[8];
     for (uint8_t& entry : levels) {
@@ -829,10 +825,10 @@ struct Track {
     return !out->full;
   }
 
-  int nextParameter(Input& in) {
+  int nextParameter(Input& in, uint32_t limit = UINT16_MAX) {
     in.spaces(true);
     in.consume(',');
-    return in.number(true);
+    return in.number(true, limit);
   }
 
   bool midiSetting(Input& in, int c, bool extended, int n) {
@@ -874,7 +870,6 @@ struct Track {
         out->bytes({0xa8, static_cast<unsigned>(n)});
         return true;
       case 'J':
-        if (n != kMissing && !inRange(n, 0, 255)) return false;
         out->bytes({0xc5, n == kMissing ? 0u : static_cast<unsigned>(n)});
         return true;
       default:
@@ -906,39 +901,43 @@ struct Track {
   }
 
   bool detune(Input& in, int source, bool midiUnits) {
-    in.spaces();
-    const int target = in.consume(',') ? in.number() : kMissing;
-    if (source == kMissing && target == kMissing) {
+    if (source == kMissing) {
       out->bytes({0xbd, 0});
       return true;
     }
-    const int min = midiUnits ? -8192 : -768;
-    const int max = midiUnits ? 8191 : 768;
+    const int min = midiUnits ? -8192 : -6144;
+    const int max = midiUnits ? 8191 : 6144;
     if (!inRange(source, min, max)) return false;
+    const auto midiDetune = [](int fm) {
+      const int scaled = fm * 683;
+      const int midi = (scaled - (scaled < 0 ? 63 : 0)) / 64;
+      return midi < -8192 ? -8192 : midi > 8191 ? 8191 : midi;
+    };
     const int fmSource = midiUnits ? source * 64 / 683 : source;
-    const int midiSource = midiUnits ? source : source * 683 / 64;
+    const int midiSource = midiUnits ? source : midiDetune(source);
+    const int target = nextParameter(in);
     if (target == kMissing) {
       out->put(0xd1);
       out->word(fmSource);
       out->word(midiSource);
       return true;
     }
-    if (!inRange(target, min, max) || source == target) return false;
-    in.spaces();
-    if (in.consume(',')) {
-      const int delay = in.number();
+    if (!inRange(target, min, max)) return false;
+    const int delay = nextParameter(in);
+    if (delay != kMissing) {
       if (!inRange(delay, 0, 32767)) return false;
       bendDelay = delay;
     }
     const int fmTarget = midiUnits ? target * 64 / 683 : target;
-    const int midiTarget = midiUnits ? target : target * 683 / 64;
+    const int midiTarget = midiUnits ? target : midiDetune(target);
+    if (midiTarget == midiSource) return false;
     out->put(0xe1);
     out->word(fmSource);
     out->word(fmTarget - fmSource);
     out->word(midiSource);
     out->word(midiTarget - midiSource);
     out->word(bendDelay);
-    out->put(target > source ? 1 : 0xff);
+    out->put(midiTarget > midiSource ? 1 : 0xff);
     return true;
   }
 
@@ -952,20 +951,23 @@ struct Track {
       in.spaces();
       const bool absolute = !extended && in.consume('*');
       const int n = in.number();
-      if (!inRange(n, 1, extended || absolute ? 65534 : whole)) return false;
+      if (!inRange(n, extended || absolute ? 0 : 1, extended || absolute ? 65534 : whole))
+        return false;
       // 行頭のディレクティブを付点として読まない。
       Input lineEnd = in;
       lineEnd.line();
       Input suffix = {in.p, lineEnd.p};
       const int ticks = durationSuffix(suffix, extended || absolute ? n : whole / n, length);
-      if (!ticks) return false;
+      if (ticks < 0) return false;
       in.p = suffix.p;
       length = ticks;
       return true;
     }
     in.spaces(true);
     const int sign = in.peek();
-    const int n = in.number(true);
+    const bool wideNumber = c == 'T' || c == '=' || c == 'H' ||
+                            (c == 'I' && !extended && midi) || (c == 'J' && extended);
+    const int n = in.number(true, wideNumber ? INT32_MAX : UINT16_MAX);
     switch (c) {
       case '@':
       case 'I':
@@ -993,14 +995,11 @@ struct Track {
         if (n != kMissing) {
           if (!inRange(n, 0, 32768)) return false;
           quantize = n == 0 ? 8 : -n;
+          if (n == 0) return true;
         }
-        in.spaces();
         // @Qn はキーオフを n tick 早める。第2引数で固定長モードを切り替える。
-        if (in.consume(',')) {
-          const int mode = in.number();
-          if (mode == kMissing) return false;
-          fixedGate = mode != 0;
-        }
+        const int mode = nextParameter(in, INT32_MAX);
+        if (mode != kMissing) fixedGate = mode != 0;
         return true;
       }
       case 'P':
@@ -1015,15 +1014,16 @@ struct Track {
         return true;
       case 'U':
         return velocity(n, sign, extended);
-      case 'V':
+      case 'V': {
         if (!inRange(n, 0, extended ? 127 : 16)) return false;
         restoreVelocity();
-        if (extended) volumeLevel = n;
-        else if (adpcm || midi) volumeLevel = n ? n * 8 - 1 : 0;
-        else volumeLevel = volume[n];
-        if (!adpcm && !midi) volumeLevel = volumeLevel * fmMasterVolume / 255;
-        out->bytes({0xb6, static_cast<unsigned>(127 - volumeLevel)});
+        int level = n;
+        if (!extended) level = adpcm || midi ? (n ? n * 8 - 1 : 0) : volume[n];
+        if (!adpcm && !midi) level = level * fmMasterVolume / 255;
+        if (!midi) velocityLevel = level;
+        out->bytes({0xb6, static_cast<unsigned>(127 - level)});
         return true;
+      }
       case 'W':
       case 'J':
         if (extended) return c == 'J' && midiSetting(in, c, true, n);
@@ -1044,7 +1044,7 @@ struct Track {
           out->word(n < 0 ? -n : n);
           return true;
         }
-        if (!inRange(n, extended ? 0 : 20, extended ? 255 : 300)) return false;
+        if (extended ? n < 0 : !inRange(n, ZMUSIC_MIN_TEMPO, ZMUSIC_MAX_TEMPO)) return false;
         out->put(extended ? 0x90 : 0x91);
         out->word(n);
         return true;
@@ -1060,15 +1060,12 @@ struct Track {
         return extended && amplitudeModulation(in, n);
       case 'C': {
         if (!extended) return false;
-        in.spaces();
-        const int reset = in.consume(',') ? in.number() : kMissing;
-        in.spaces();
-        const int initial = in.consume(',') ? in.number() : kMissing;
+        const int reset = nextParameter(in, INT32_MAX);
+        const int initial = nextParameter(in);
         if ((n == kMissing && reset == kMissing && initial == kMissing) ||
             (n != kMissing && !inRange(n, 0, 127)) ||
-            (reset != kMissing && reset < 0) ||
             (initial != kMissing && !inRange(initial, 0, 127))) return false;
-        const int resetValue = reset == kMissing ? 255 : (reset > 127 ? 128 : reset);
+        const int resetValue = reset == kMissing ? 255 : (inRange(reset, 0, 127) ? reset : 128);
         out->bytes({0x9a, static_cast<uint8_t>(n == kMissing ? 255 : n),
                     static_cast<uint8_t>(resetValue),
                     static_cast<uint8_t>(initial == kMissing ? 255 : initial)});
@@ -1084,7 +1081,7 @@ struct Track {
       case 'B':
         return extended && !adpcm && detune(in, n, c == 'B');
       case '=':
-        if (adpcm || (n != kMissing && !inRange(n, 0, 31))) return false;
+        if (adpcm) return false;
         velocityEnabled = n != kMissing && (n & 16) != 0 && velocityCount != 0;
         out->bytes({0xc7, n == kMissing ? 0u : static_cast<unsigned>(n)});
         return true;
@@ -1099,13 +1096,17 @@ struct Track {
       }
       case 'S':
       case 'H': {
-        in.spaces();
-        const int second = in.consume(',') ? in.number() : kMissing;
-        if (n == kMissing && second == kMissing) return false;
-        const int min = extended && c == 'S' ? 1 : 0;
-        const int max = extended ? (c == 'S' ? 32767 : 65534) : (c == 'S' ? 31 : 65535);
-        if ((n != kMissing && !inRange(n, min, max)) ||
-            (second != kMissing && !inRange(second, min, max))) return false;
+        if (adpcm) return false;
+        const bool delay = extended && c == 'H';
+        const bool omittedDelay = delay && n == kMissing && in.peek() == ',';
+        const int second = nextParameter(in, !extended && c == 'H' ? INT32_MAX : UINT16_MAX);
+        if (n == kMissing && second == kMissing && !omittedDelay) return false;
+        if (extended || c == 'S') {
+          const int min = extended && c == 'S' ? 1 : 0;
+          const int max = extended ? (c == 'S' ? 16383 : 65534) : 31;
+          if ((n != kMissing && !inRange(n, min, max)) ||
+              (second != kMissing && !inRange(second, min, max))) return false;
+        }
         if (extended) {
           const unsigned omitted = c == 'S' ? 0 : 0xffff;
           out->put(c == 'S' ? 0xd6 : 0xe8);
@@ -1186,9 +1187,11 @@ struct Track {
         }
         const int amount = relativeVolume * repetitions;
         const int change = adpcm || midi ? amount : amount * fmMasterVolume / 255;
-        volumeLevel += c == '~' ? change : -change;
-        if (volumeLevel < 0) volumeLevel = 0;
-        else if (volumeLevel > 127) volumeLevel = 127;
+        if (!midi) {
+          velocityLevel += c == '~' ? change : -change;
+          if (velocityLevel < 0) velocityLevel = 0;
+          else if (velocityLevel > 127) velocityLevel = 127;
+        }
         const unsigned command = (relativeVolumeIsVelocity ? 0xcau : 0xaau) + (c == '_');
         out->bytes({command, static_cast<unsigned>(change)});
         return true;
@@ -1214,7 +1217,7 @@ struct Track {
     if (!in.consume('}')) return false;
     const uint8_t* end = in.p - 1;
     const int ticks = duration(in, length);
-    if (!ticks) return false;
+    if (ticks <= 0) return false;
 
     Output countOutput(nullptr, 262144);
     Track counter = *this;
@@ -2175,17 +2178,18 @@ struct Compiler {
     }
     if (type == '@' || type == 'V') return voice(args, type);
     if (type == 'X') return commonMidiData(args, false, true) && args.done();
-    int value = args.number();
+    int value = args.number(false, type == 'O' || type == 'B' ? INT32_MAX : UINT16_MAX);
     args.spaces();
     if (!args.done()) return false;
-    if (type == 'B' && (value == kMissing || inRange(value, 0, 1))) {
-      midiChannelBase = value == 1;
+    if (type == 'B') {
+      midiChannelBase = value != kMissing && value != 0;
       return true;
     }
     if (type == 'D' || type == 'U') return true;
-    if (type == 'O' && inRange(value, 20, 300)) {
+    if (type == 'O' && value >= 0) {
       writer.put(5);
-      writer.word(value);
+      writer.word(value < ZMUSIC_MIN_TEMPO ? ZMUSIC_MIN_TEMPO :
+                  value > ZMUSIC_MAX_TEMPO ? ZMUSIC_MAX_TEMPO : value);
       return true;
     }
     if (type == 'Z') {
@@ -2263,8 +2267,8 @@ struct Compiler {
         } else if (commonPass) {
           if (!common(args, type)) return fail(start, "invalid ZMS command");
         } else if (type == 'B' || type == 'D' || type == 'U' || type == 'Z') {
-          const int value = args.number();
-          if (type == 'B') track.midiChannelBase = value == 1;
+          const int value = args.number(false, type == 'B' ? INT32_MAX : UINT16_MAX);
+          if (type == 'B') track.midiChannelBase = value != kMissing && value != 0;
           if (type == 'D') track.debugMarkers = value == kMissing ? !track.debugMarkers : value != 0;
           if (type == 'U') track.relativeVolumeIsVelocity = value != kMissing && value != 0;
           if (type == 'Z') track.whole = value == kMissing ? kWholeNoteTicks : value;

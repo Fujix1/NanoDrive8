@@ -141,7 +141,7 @@ static bool pcm_effect_protected;
 static const uint8_t* zpd_name;
 static size_t zpd_name_length;
 static uint32_t tempo_base;
-static unsigned tempo, timer_b;
+static uint16_t tempo, timer_value;
 static bool uses_midi;
 static unsigned midi_families, midi_names;
 static uint16_t whole_note_ticks;
@@ -191,17 +191,21 @@ static int clamp(int value, int min, int max) {
   return value;
 }
 
-static void set_tempo(int bpm) {
-  tempo = clamp(bpm, 20, 300);
-  const unsigned divisor = tempo * 16;
-  // 原版の calc_tm_b_ と同じく、タイマーBのカウント数は切り上げる。
+static void set_tempo(uint16_t bpm) {
+  tempo = bpm;
+  // 原版の calc_tm_b_ は16ビットの除数で割り、余りがあれば切り上げる。
+  const uint16_t divisor = (uint16_t)(bpm * 16u);
+  if (!divisor || tempo_base / divisor > UINT16_MAX) return;
   const unsigned counts = tempo_base / divisor + (tempo_base % divisor != 0);
-  timer_b = 256 - clamp(counts, 1, 256);
+  timer_value = (uint16_t)(256u - counts);
 }
 
-static void set_timer(int value) {
-  timer_b = clamp(value, 0, 255);
-  tempo = clamp(tempo_base / (16 * (256 - timer_b)), 20, 300);
+static void set_timer(uint16_t value) {
+  timer_value = value;
+  // 原版の gyakusan_tm_b と同じ16ビット演算でテンポを逆算する。
+  const uint16_t divisor = (uint16_t)((256u - value) * 16u);
+  if (divisor && tempo_base / divisor <= UINT16_MAX)
+    tempo = (uint16_t)(tempo_base / divisor + (tempo_base % divisor != 0));
 }
 
 enum { MIDI_GS = 1, MIDI_LA = 2, MIDI_U220 = 4, MIDI_M1 = 8 };
@@ -340,7 +344,7 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
       case 0x05:
         args = take(reader, 2);
         if (!args) return false;
-        set_tempo(be16(args));
+        set_tempo(clamp(be16(args), ZMUSIC_MIN_TEMPO, ZMUSIC_MAX_TEMPO));
         explicit_tempo = true;
         break;
       case 0x42:
@@ -540,6 +544,7 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   tempo_base = 78125;  // 4 MHz、全音符192 tick
   whole_note_ticks = 192;
   explicit_tempo = false;
+  timer_value = 0;
   set_tempo(120);
   const uint8_t* comment = NULL;
   size_t comment_length = 0;
@@ -1636,19 +1641,29 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
             next != 0xca && next != 0xcb) set_attenuation(track, 127 - track->velocity);
       }
       return true;
-    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: {
       args = take(reader, 2);
       if (!args) return false;
-      switch (command) {
-        case 0x90: set_timer(be16(args)); break;
-        case 0x91: set_tempo(be16(args)); break;
-        case 0x92: set_timer((int)timer_b + be16(args)); break;
-        case 0x93: set_timer((int)timer_b - be16(args)); break;
-        case 0x94: set_tempo((int)tempo + be16(args)); break;
-        case 0x95: set_tempo((int)tempo - be16(args)); break;
+      const unsigned value = be16(args);
+      if (command == 0x90) {
+        set_timer(value);
+      } else if (command == 0x91) {
+        set_tempo(value);
+      } else if (command == 0x92) {
+        const uint16_t next = (uint16_t)(timer_value + value);
+        set_timer(next < 255 ? next : 255);
+      } else if (command == 0x93) {
+        set_timer(timer_value >= value ? timer_value - value : 0);
+      } else if (command == 0x94) {
+        const uint16_t next = (uint16_t)(tempo + value);
+        set_tempo(next < ZMUSIC_MAX_TEMPO ? next : ZMUSIC_MAX_TEMPO);
+      } else {
+        const uint16_t next = (uint16_t)(tempo - value);
+        set_tempo(next > ZMUSIC_MIN_TEMPO ? next : ZMUSIC_MIN_TEMPO);
       }
       explicit_tempo = true;
       return true;
+    }
     case 0x98:
       args = take(reader, 2);
       if (!args) return false;
@@ -1768,7 +1783,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       args = take(reader, 1);
       if (!args) return false;
       // 原版のコンパイラは r*0 を $AD/$CD, $80 に変換する。
-      if (args[0] == 0x80) return true;
+      if (args[0] == 0x80 || args[0] == 0xd0) return true;
       if (args[0] > 0x80) return false;
       if (track->channel >= FM_CHANNELS) {
         start_pcm(track, pcm_channel(track), track->pcm_bank * 128u + args[0],
@@ -2177,7 +2192,7 @@ void zmusic_stop(void) {
 }
 
 uint32_t zmusic_interval_us(void) {
-  return (256 - timer_b) * 256u;
+  return (256u - (uint8_t)timer_value) * 256u;
 }
 
 uint16_t zmusic_whole_note_ticks(void) {
