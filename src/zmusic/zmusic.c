@@ -33,9 +33,19 @@ typedef struct {
 } PitchSequence;
 
 typedef struct {
+  const uint8_t* data;
+  uint32_t wave_ticks;
+  uint16_t interval, wait;
+  uint8_t index, increment, remainder;
+  int8_t depth, level, direction, step;
+  bool pending, chain;
+} AmplitudeSequence;
+
+typedef struct {
   size_t start, end, pc, loop;
   size_t segno, coda;
   bool dc_taken, ds_taken;
+  uint8_t debug_skip;
   unsigned loops;
   uint16_t step, gate;
   uint8_t number, sync_state;
@@ -69,6 +79,7 @@ typedef struct {
   uint16_t am_delay, am_wait, am_speed;
   uint32_t modulation_phase, am_phase;
   PitchSequence pitch_sequence;
+  AmplitudeSequence am_sequence;
   int8_t am_depth, am_level;
   Repeat repeats[8];
   uint8_t repeat_depth;
@@ -108,6 +119,7 @@ static const uint8_t carriers[] = {8, 8, 8, 8, 10, 14, 14, 15};
 static const uint8_t key_codes[] = {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14};
 
 static const uint8_t* song;
+static size_t common_end;
 static const uint8_t* song_comment;
 static size_t song_comment_length;
 static Track* tracks;
@@ -266,8 +278,40 @@ static const uint8_t* take_midi_data(Reader* reader, size_t* size) {
   return take(reader, *size);
 }
 
+static const uint8_t* take_string(Reader* reader) {
+  const uint8_t* start = reader->data + reader->cursor;
+  const uint8_t* end = memchr(start, 0, reader->end - reader->cursor);
+  if (!end) return NULL;
+  reader->cursor = end - reader->data + 1;
+  return start;
+}
+
+static bool take_sample_definition(Reader* reader, ZMusicSampleDefinition* definition) {
+  const uint8_t* args = take(reader, 19);
+  if (!args) return false;
+  *definition = (ZMusicSampleDefinition){
+    .record = args,
+    .key = be16(args), .pitch = be16(args + 2), .volume = be16(args + 4),
+    .mix_delay = be16(args + 6), .mix_key = be16(args + 8),
+    .cut_offset = be16(args + 10), .cut_size = be16(args + 12), .reverse = args[14],
+    .fade_offset = be16(args + 15), .fade_mode = args[17], .fade_level = args[18]
+  };
+  if (definition->key >= ZMUSIC_ZPD_SAMPLES || definition->pitch > 24 || definition->volume > 300 ||
+      (definition->mix_key >= ZMUSIC_ZPD_SAMPLES && definition->mix_key != 0xffff) ||
+      definition->fade_level > 127) return false;
+  if (reader->cursor == reader->end) return false;
+  if (reader->data[reader->cursor]) {
+    definition->filename = take_string(reader);
+    return definition->filename != NULL;
+  }
+  const uint8_t* index = take(reader, 4);
+  if (!index || be32(index) >= ZMUSIC_ZPD_SAMPLES) return false;
+  definition->source_key = be16(index + 2);
+  return true;
+}
+
 static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t* comment_length,
-                                 bool* has_voices) {
+                                 bool* has_voices, bool* has_samples) {
   for (;;) {
     const uint8_t* command = take(reader, 1);
     if (!command) return false;
@@ -329,17 +373,10 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         break;
       }
       case 0x40: {
-        args = take(reader, 19);
-        if (!args) return false;
-        const unsigned key = be16(args);
-        if (key >= ZMUSIC_ZPD_SAMPLES || be32(args + 2) != 0 ||
-            be32(args + 6) != 0x0000ffff || be32(args + 10) != 0 ||
-            args[14] != 0 || be32(args + 15) != 0) return false;
-        const uint8_t* name = reader->data + reader->cursor;
-        const uint8_t* end = memchr(name, 0, reader->end - reader->cursor);
-        if (!end || end == name) return false;
-        sample_files[key] = name;
-        reader->cursor = end - reader->data + 1;
+        ZMusicSampleDefinition definition;
+        if (!take_sample_definition(reader, &definition)) return false;
+        *has_samples = true;
+        sample_files[definition.key] = definition.filename;
         break;
       }
       case 0x60:
@@ -351,6 +388,7 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         const uint8_t* end = memchr(start, 0, reader->end - reader->cursor);
         if (!end) return false;
         reader->cursor = end - reader->data + 1;
+        if (*command == 0x60 && start != end) *has_samples = true;
         if (*command == 0x63 && start != end) {
           zpd_name = start;
           zpd_name_length = end - start;
@@ -375,6 +413,59 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         return false;
     }
   }
+}
+
+bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
+                            ZMusicSampleDefinition* definition, const uint8_t** list) {
+  if (!data) {
+    data = song;
+    length = common_end;
+  } else if (!zmusic_has_zmd_header(data, length)) {
+    return false;
+  }
+  if (!data || length < 8) return false;
+  *list = NULL;
+  Reader reader = {data, *cursor ? *cursor : 8, length};
+  while (reader.cursor < reader.end) {
+    const unsigned command = *take(&reader, 1);
+    size_t size;
+    switch (command) {
+      case 0x40:
+        if (!take_sample_definition(&reader, definition)) return false;
+        *cursor = reader.cursor;
+        return true;
+      case 0x60:
+        *list = take_string(&reader);
+        if (!*list) return false;
+        *definition = (ZMusicSampleDefinition){.record = *list};
+        *cursor = reader.cursor;
+        return true;
+      case 0x04: case 0x1b: if (!take(&reader, 1 + VOICE_SIZE)) return false; break;
+      case 0x05: if (!take(&reader, 2)) return false; break;
+      case 0x15: if (!take(&reader, 1)) return false; break;
+      case 0x18: if (!take_midi_data(&reader, &size)) return false; break;
+      case 0x42: if (!take(&reader, 5)) return false; break;
+      case 0x4a: {
+        const uint8_t* wave = take(&reader, 6);
+        if (!wave || !take(&reader, 2u * be16(wave))) return false;
+        break;
+      }
+      case 0x61: case 0x62: case 0x63: case 0x7f:
+        if (!take_string(&reader)) return false;
+        break;
+      case 0x7e: break;
+      default: return false;
+    }
+  }
+  return false;
+}
+
+bool zmusic_next_sample_definition(size_t* cursor, ZMusicSampleDefinition* definition) {
+  const uint8_t* list;
+  while (zmusic_next_pcm_record(NULL, 0, cursor, definition, &list)) {
+    if (!list) return true;
+  }
+  return false;
 }
 
 size_t zmusic_workspace_size(void) {
@@ -412,6 +503,7 @@ static bool valid_sound_effect(const uint8_t* data, size_t size, const size_t* s
 ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput callbacks,
                             void* workspace, size_t workspace_size) {
   track_count = 0;
+  common_end = 0;
   command_failed = false;
   song_comment = NULL;
   song_comment_length = 0;
@@ -452,13 +544,16 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   const uint8_t* comment = NULL;
   size_t comment_length = 0;
   bool has_voices = false;
-  if (has_header && !read_common_commands(&reader, &comment, &comment_length, &has_voices))
+  bool has_samples = false;
+  if (has_header && !read_common_commands(&reader, &comment, &comment_length, &has_voices,
+                                          &has_samples))
     return ZMUSIC_INVALID;
   unsigned count;
   size_t starts[MAX_TRACKS];
   if (!read_track_table(&reader, &count, starts) ||
       (!has_header && !valid_sound_effect(data, size, starts, count))) return ZMUSIC_INVALID;
   const size_t table_start = reader.cursor - count * 6;
+  if (has_header) common_end = table_start - 2;
 
   song = data;
   song_comment = comment;
@@ -507,7 +602,7 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   }
   if (count == 0) {
     if (has_voices) return ZMUSIC_VOICE_BANK;
-    if (zpd_name) return ZMUSIC_PCM_BANK;
+    if (zpd_name || has_samples) return ZMUSIC_PCM_BANK;
     return ZMUSIC_CONTROL_DATA;
   }
   if (timing_only) return ZMUSIC_TIMING_DATA;
@@ -598,18 +693,20 @@ static unsigned command_args(uint8_t command) {
     case 0xb4: case 0xb7: case 0xb8: case 0xb9: case 0xbb: case 0xbc: case 0xbd: case 0xbe:
     case 0xc0: case 0xc7: case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: case 0xcd: case 0xce:
     case 0xd9: case 0xda: case 0xdb:
+    case 0xa8: case 0xc5:
       return 1;
     case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x98:
     case 0x9b: case 0x9c: case 0xb5: case 0xc1: case 0xc2: case 0xc4: case 0xd0:
     case 0xd5: case 0xd7: case 0xd8:
-    case 0xe6: case 0xf1: case 0xf2:
+    case 0x99: case 0xd3: case 0xe6: case 0xf1: case 0xf2:
       return 2;
-    case 0x9a: case 0xc3: case 0xeb:
+    case 0x9a: case 0xc3: case 0xeb: case 0xed:
       return 3;
-    case 0xd1: case 0xd6: case 0xe8:
+    case 0xd1: case 0xd2: case 0xd6: case 0xe8:
       return 4;
     case 0xfe: return 5;
     case 0xe3: return 8;
+    case 0xef: return 9;
     case 0xe0: case 0xe1: return 11;
     case 0xe2: return 13;
     case 0xee: return 17;
@@ -1072,6 +1169,25 @@ static void start_held_note(Track* track, uint8_t note, bool tied, bool steal) {
   }
 }
 
+static unsigned am_period(const Track* track) {
+  return track->am_speed * (track->am_wave == 0 || track->am_wave == 3 ? 4u : 2u);
+}
+
+static void set_am_depth(Track* track, unsigned value) {
+  AmplitudeSequence* sequence = &track->am_sequence;
+  const int depth = value < 128 ? value : (int)value - 256;
+  if (!depth) return;
+  const int period = am_period(track);
+  const unsigned magnitude = depth < 0 ? -depth : depth;
+  sequence->depth = depth;
+  sequence->level = depth < 0 ? depth : 0;
+  sequence->direction = depth < 0 ? -1 : 1;
+  sequence->step = track->am_wave == 1 ? depth : depth / period;
+  sequence->increment = ((magnitude % period) * 256u + period - 1) / period;
+  sequence->remainder = 0;
+  sequence->wave_ticks = period;
+}
+
 static void start_note(Track* track, uint8_t note, bool tied) {
   if (track->channel >= FM_CHANNELS) return;
   if (track->zero_length_chord) {
@@ -1111,6 +1227,20 @@ static void start_note(Track* track, uint8_t note, bool tied) {
       start_pitch_sequence(track);
     else if (tied)
       track->pitch_sequence.wait = 0;
+  }
+  if (track->am_enabled && track->am_sequence.data &&
+      (track->am_sequence.pending || (!tied && !track->am_hold))) {
+    AmplitudeSequence* sequence = &track->am_sequence;
+    sequence->index = 0;
+    sequence->interval = track->step / 8;
+    sequence->wait = sequence->interval;
+    sequence->pending = false;
+    sequence->chain = false;
+    track->am_wait = track->am_wave >= FIRST_USER_WAVE ? track->am_speed : 0;
+    if (sequence->data[0] & 1) {
+      sequence->depth = sequence->level = 0;
+      if (track->am_wave < FIRST_USER_WAVE) set_am_depth(track, sequence->data[1]);
+    }
   }
   if (track->aftertouch_enabled && (!tied || track->aftertouch_pending)) {
     track->aftertouch_index = 0;
@@ -1248,14 +1378,60 @@ static void update_pitch_effects(Track* track) {
   if (changed) write_pitch(track, modulation);
 }
 
+static int advance_am_sequence(Track* track) {
+  if (track->am_wave >= FIRST_USER_WAVE)
+    return clamp(-waveform_value(track->am_wave, &track->am_phase, track->am_speed), -128, 127);
+  AmplitudeSequence* sequence = &track->am_sequence;
+  bool new_interval = false;
+  if (sequence->wait && --sequence->wait == 0 && ++sequence->index < 8) {
+    sequence->wait = sequence->interval;
+    new_interval = true;
+  }
+  const unsigned index = sequence->index;
+  const unsigned period = am_period(track);
+  if ((new_interval || sequence->chain) && index < 8 && (sequence->data[0] & (1u << index))) {
+    const unsigned next = sequence->data[index + 1];
+    bool ready = sequence->wave_ticks == (track->am_wave == 3 ? 0 : period);
+    if (track->am_wave == 1 || track->am_wave == 2)
+      ready &= (sequence->level < 0) == (next >= 128);
+    sequence->chain = sequence->depth && !ready;
+    if (!sequence->chain) set_am_depth(track, next);
+  }
+  int level = sequence->level;
+  if (!sequence->depth || !sequence->wave_ticks) return level;
+  if (track->am_wave != 1) {
+    level -= sequence->step;
+    const unsigned fraction = sequence->remainder + sequence->increment;
+    sequence->remainder = fraction;
+    if (fraction >= 256) level -= sequence->direction;
+    sequence->level = level;
+  }
+  if (--sequence->wave_ticks == 0 && track->am_wave != 3) {
+    sequence->wave_ticks = period;
+    sequence->remainder = 0;
+    if (track->am_wave == 0) {
+      sequence->level = sequence->depth < 0 ? sequence->depth : 0;
+    } else if (track->am_wave == 1) {
+      sequence->level -= sequence->step;
+      sequence->step = -sequence->step;
+    } else {
+      sequence->step = -sequence->step;
+      sequence->direction = -sequence->direction;
+    }
+  }
+  return level;
+}
+
 static void update_amplitude_modulation(Track* track) {
-  if (!track->am_enabled || !track->am_depth || !track->am_mask) return;
+  if (!track->am_enabled || (!track->am_depth && !track->am_sequence.data)) return;
   if (track->am_wait) {
     --track->am_wait;
     return;
   }
   int level;
-  if (track->am_wave >= FIRST_USER_WAVE) {
+  if (track->am_sequence.data && !track->am_sequence.pending) {
+    level = advance_am_sequence(track);
+  } else if (track->am_wave >= FIRST_USER_WAVE) {
     const int sample = waveform_value(track->am_wave, &track->am_phase, track->am_speed);
     level = clamp(track->am_depth < 0 ? -sample : sample, -128, 127);
   } else {
@@ -1339,7 +1515,62 @@ static bool repeat_command(Track* track, Reader* reader, uint8_t command) {
   return true;
 }
 
+static unsigned work_value(uint8_t command, unsigned old, unsigned value) {
+  return (uint8_t)(command == 0xd5 ? value : command == 0xd7 ? old + value : old - value);
+}
+
+static unsigned work_word(uint8_t command, unsigned old, unsigned offset, unsigned value) {
+  if (offset & 1) return (old & 0xff00) | work_value(command, old & 0xff, value);
+  return (work_value(command, old >> 8, value) << 8) | (old & 0xff);
+}
+
+static bool write_track_work(Track* track, uint8_t command, unsigned offset, unsigned value) {
+  // 原版のオフセットで指定できる、再生ワーク内の対応する値。
+  switch (offset) {
+    case 0x00: case 0x01: track->step = work_word(command, track->step, offset, value); break;
+    case 0x02: case 0x03: track->gate = work_word(command, track->gate, offset, value); break;
+    case 0x08: track->fade_speed = work_value(command, track->fade_speed, value); break;
+    case 0x1e: track->pan = work_value(command, track->pan, value) & 3; break;
+    case 0x1f:
+      track->attenuation = clamp(work_value(command, track->attenuation, value), 0, 127);
+      break;
+    case 0x50: case 0x51:
+      track->detune = (int16_t)work_word(command, (uint16_t)track->detune, offset, value);
+      break;
+    case 0x54: case 0x55:
+      track->slide_delay = work_word(command, track->slide_delay, offset, value);
+      break;
+    case 0x56: case 0x57:
+      track->bend_delay = work_word(command, track->bend_delay, offset, value);
+      break;
+    case 0x91: track->am_mask = work_value(command, track->am_mask, value) & 15; break;
+    case 0x9a: case 0x9b:
+      track->modulation_delay = work_word(command, track->modulation_delay, offset, value);
+      break;
+    case 0x9c: case 0x9d:
+      track->am_delay = work_word(command, track->am_delay, offset, value);
+      break;
+    case 0xbe: case 0xbf:
+      track->modulation_depth =
+          (int16_t)work_word(command, (uint16_t)track->modulation_depth, offset, value);
+      break;
+    case 0xd0: track->pan_position = work_value(command, track->pan_position, value); break;
+    case 0xd1: track->suppress_key_off = work_value(command, track->suppress_key_off ? 255 : 0, value) != 0; break;
+    case 0xd2: track->pcm_mode = work_value(command, track->pcm_mode, value) & 31; break;
+    case 0xd3: track->velocity = clamp(work_value(command, track->velocity, value), 0, 127); break;
+    case 0xd7: track->chord_delay = work_value(command, track->chord_delay, value); break;
+    case 0xf1: track->am_depth = (int8_t)work_value(command, (uint8_t)track->am_depth, value); break;
+    case 0xff: track->user_work = work_value(command, track->user_work, value); break;
+    default: return false;
+  }
+  return true;
+}
+
 static bool play_command(Track* track, Reader* reader, uint8_t command) {
+  if (track->debug_skip &&
+      (command <= 0x80 || command == 0xad || command == 0xcd || command == 0xd0 ||
+       command == 0xe0 || command == 0xe2 || command == 0xfe || command == 0x9b))
+    return take_track_args(reader, command, NULL) != NULL;
   const uint8_t* args;
   if (command <= 0x80 || command == 0xd0 || command == 0xe0 || command == 0xfe) {
     const bool wide = command == 0xe0 || command == 0xfe;
@@ -1557,6 +1788,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       if (!args) return false;
       track->am_depth = args[0] < 128 ? args[0] : (int)args[0] - 256;
       track->am_enabled = track->am_depth != 0;
+      track->am_sequence = (AmplitudeSequence){0};
       track->am_phase = 0;
       track->am_wait = track->am_delay;
       return true;
@@ -1665,6 +1897,11 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       args = take(reader, 1);
       if (!args) return false;
       if (*args <= 2) return true;
+      if (*args == 11 || *args == 12) {
+        if (!track->debug_skip) track->debug_skip = *args;
+        else if (track->debug_skip == *args) track->debug_skip = 0;
+        return true;
+      }
       if (*args == 3) {
         if (!track->dc_taken) {
           track->dc_taken = true;
@@ -1753,12 +1990,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       return true;
     case 0xd5: case 0xd7: case 0xd8:
       args = take(reader, 2);
-      if (!args || args[0] != 0xff) return false;
-      // $FF は原版の p_user。演奏ワークへの任意書き込みには使わない。
-      if (command == 0xd5) track->user_work = args[1];
-      else if (command == 0xd7) track->user_work += args[1];
-      else track->user_work -= args[1];
-      return true;
+      return args && write_track_work(track, command, args[0], args[1]);
     case 0xd6: {
       args = take(reader, 4);
       if (!args) return false;
@@ -1821,6 +2053,13 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->pitch_sequence.data = args;
       track->pitch_sequence.pending = true;
       track->modulation_enabled = true;
+      return true;
+    case 0xef:
+      args = take(reader, 9);
+      if (!args) return false;
+      track->am_sequence.data = args;
+      track->am_sequence.pending = true;
+      track->am_enabled = true;
       return true;
     case 0xf0:
       return true;

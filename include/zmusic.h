@@ -37,6 +37,17 @@ const uint8_t* zmusic_comment(size_t* length);
 const char* zmusic_midi_device_name(unsigned index);
 const uint8_t* zmusic_zpd_name(size_t* length);
 const uint8_t* zmusic_sample_file(unsigned key);
+typedef struct {
+  const uint8_t* filename;
+  const uint8_t* record;
+  uint16_t key, source_key, pitch, volume, mix_key, mix_delay, cut_offset, cut_size, fade_offset;
+  uint8_t reverse, fade_mode, fade_level;
+} ZMusicSampleDefinition;
+// cursor は 0 で初期化する。ZMD2 共通コマンド内の $40 を出現順に読む。
+bool zmusic_next_sample_definition(size_t* cursor, ZMusicSampleDefinition* definition);
+// data を省略すると現在の曲を使う。$60 の場合は list にファイル名を返す。
+bool zmusic_next_pcm_record(const uint8_t* data, size_t size, size_t* cursor,
+                            ZMusicSampleDefinition* definition, const uint8_t** list);
 // sample < 0 はキーオフ。mode は Z-MUSIC v2 の @F。
 typedef bool (*ZMusicPcmOutput)(uint8_t channel, int sample, uint8_t mode,
                                uint8_t volume, uint8_t pan);

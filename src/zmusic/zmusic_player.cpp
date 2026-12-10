@@ -1,5 +1,6 @@
 #include "zmusic.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <esp_heap_caps.h>
@@ -102,6 +103,147 @@ bool loadPcmFile(const String& path, unsigned key) {
   return true;
 }
 
+// Z-MUSIC v2 のサンプル加工用コーデック。演奏時の OKI コーデックとは累算方法が異なる。
+struct SampleCodec {
+  static constexpr int scale[] = {16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+                                  73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253,
+                                  279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876,
+                                  963, 1060, 1166, 1282, 1411, 1552};
+  int16_t signal = 0;
+  int index = 0;
+
+  int16_t decode(unsigned nibble) {
+    static constexpr int change[] = {-1, -1, -1, -1, 2, 4, 6, 8};
+    const int step = scale[index];
+    int delta = step / 8;
+    if (nibble & 4) delta += step;
+    if (nibble & 2) delta += step / 2;
+    if (nibble & 1) delta += step / 4;
+    signal = static_cast<int16_t>(signal + (nibble & 8 ? -delta : delta));
+    index = std::max(0, std::min(48, index + change[nibble & 7]));
+    return signal;
+  }
+
+  unsigned encode(int16_t value) {
+    int diff = static_cast<int16_t>(value - signal);
+    unsigned nibble = 0;
+    if (diff < 0) {
+      nibble = 8;
+      diff = static_cast<int16_t>(-diff);
+    }
+    int step = scale[index];
+    for (unsigned bit = 4; bit; bit >>= 1, step >>= 1) {
+      if (diff > step) {
+        diff -= step;
+        nibble |= bit;
+      }
+    }
+    decode(nibble);
+    return nibble;
+  }
+};
+constexpr int SampleCodec::scale[];
+
+bool processSample(const ZMusicSampleDefinition& definition, ZMusicPcmSample sample,
+                   ZMusicPcmSample mix, bool pcm16, uint32_t outputOffset) {
+  static constexpr uint16_t pitchUp[] = {61858, 58386, 55109, 52016, 49097, 46341,
+                                         43740, 41285, 38968, 36781, 34716, 32768};
+  static constexpr uint16_t pitchDown[] = {0, 58179, 51236, 44682, 38496, 32657,
+                                           27146, 21944, 17034, 12400, 8026, 3897};
+  const unsigned pitch = definition.volume ? definition.pitch : 12;
+  const unsigned gain = (definition.volume ? definition.volume : 100) * 128u / 100u;
+  const unsigned inputCount = pcm16 ? sample.size / 2 : sample.size * 2;
+  const unsigned mixCount = mix.size ? 2u * (definition.mix_delay + mix.size) : 0;
+  const unsigned capacity = std::max(inputCount * (pitch < 12 ? 2u : 1u), mixCount);
+  if (!inputCount || (pcm16 && (sample.size & 1)) || capacity > MAX_PCM_SIZE / sizeof(int16_t))
+    return false;
+  std::unique_ptr<int16_t, decltype(&heap_caps_free)> pcm(
+      static_cast<int16_t*>(heap_caps_malloc(capacity * sizeof(int16_t),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      heap_caps_free);
+  if (!pcm) return false;
+  uint8_t* const data = ndFile.data + ZPD_OFFSET;
+  const uint8_t* source = data + sample.offset;
+  SampleCodec codec;
+  unsigned count = 0;
+  uint16_t phase = 0;
+  int16_t previous = 0;
+  for (unsigned i = 0; i < inputCount; ++i) {
+    const int16_t sampleValue = pcm16
+        ? static_cast<int16_t>((source[2 * i] << 8) | source[2 * i + 1])
+        : codec.decode((source[i / 2] >> (4 * (i & 1))) & 15);
+    const int16_t value = static_cast<int16_t>((sampleValue * static_cast<int>(gain)) >> 7);
+    if (i && pitch > 12) {
+      const unsigned next = phase + pitchUp[pitch - 13];
+      phase = next;
+      if (next >= 65536) pcm.get()[count++] = value;
+    } else {
+      if (i && pitch < 12) {
+        const unsigned next = phase + pitchDown[pitch];
+        phase = next;
+        if (!pitch || next >= 65536)
+          pcm.get()[count++] = static_cast<int16_t>(value + previous) >> 1;
+      }
+      pcm.get()[count++] = value;
+    }
+    previous = value;
+  }
+  const unsigned cut = 2u * definition.cut_offset;
+  if (cut >= count) return false;
+  int16_t* samples = pcm.get();
+  if (definition.cut_size || cut) {
+    const unsigned length = definition.cut_size ? 2u * definition.cut_size : count - cut;
+    if (length > count - cut) return false;
+    std::memmove(samples, samples + cut, length * sizeof(*samples));
+    count = length;
+  }
+  if (definition.reverse) std::reverse(samples, samples + count);
+  if (definition.fade_mode) {
+    const unsigned pivot = 2u * definition.fade_offset;
+    if (pivot >= count) return false;
+    const bool fadeIn = definition.fade_mode & 0x80;
+    const unsigned start = fadeIn ? 0 : pivot;
+    const unsigned end = fadeIn ? pivot : count;
+    const unsigned length = end - start;
+    int level = fadeIn ? definition.fade_level : 128;
+    const int direction = fadeIn ? 1 : -1;
+    if (!length) return false;
+    const unsigned range = 128u - definition.fade_level;
+    const int step = static_cast<int>(range / length) * direction;
+    const unsigned fraction = ((range % length) * 65536u + length - 1) / length;
+    uint16_t remainder = 0;
+    for (unsigned i = start; i < end; ++i) {
+      samples[i] = (samples[i] * level) >> 7;
+      const unsigned next = remainder + fraction;
+      remainder = next;
+      level += step + (next >= 65536 ? direction : 0);
+    }
+  }
+  if (mixCount) {
+    SampleCodec mixCodec;
+    const unsigned start = 2u * definition.mix_delay;
+    std::fill(samples + count, samples + std::max(count, mixCount), 0);
+    for (unsigned i = start; i < mixCount; ++i) {
+      const unsigned offset = i - start;
+      const uint8_t pair = data[mix.offset + offset / 2];
+      samples[i] = static_cast<int16_t>(samples[i] + mixCodec.decode((pair >> (4 * (offset & 1))) & 15));
+    }
+    count = std::max(count, mixCount);
+  }
+  const unsigned bytes = count / 2;
+  if (!bytes || bytes > MAX_ZPD_SIZE - outputOffset) return false;
+  codec = {};
+  for (unsigned i = 0; i < bytes; ++i) {
+    const unsigned low = codec.encode(samples[2 * i]);
+    data[outputOffset + i] = low | (codec.encode(samples[2 * i + 1]) << 4);
+  }
+  zpdCache->samples[definition.key] = {outputOffset, bytes};
+  zpdCache->decodedOffsets[definition.key] = kNotDecoded;
+  zpdCache->sourceSize = outputOffset + bytes;
+  invalidateZMusicPcmCache();
+  return true;
+}
+
 String pcmFilename(const uint8_t* reference, size_t length) {
   String name = sjisToUtf8(std::vector<uint8_t>(reference, reference + length));
   name.replace('\\', '/');
@@ -111,6 +253,120 @@ String pcmFilename(const uint8_t* reference, size_t length) {
 String pcmPath(const String& folder, const String& name) {
   return name.startsWith("/") ? name : folder + (folder == "/" ? "" : "/") + name;
 }
+
+bool applySampleDefinition(const ZMusicSampleDefinition& definition, const String& folder,
+                           const String& name) {
+  const unsigned key = definition.key;
+  const ZMusicPcmSample old = zpdCache->samples[key];
+  const uint32_t oldDecoded = zpdCache->decodedOffsets[key];
+  const uint32_t outputOffset = zpdCache->sourceSize;
+  const bool mixing = definition.mix_key != 0xffff;
+  const ZMusicPcmSample mix = mixing ? zpdCache->samples[definition.mix_key] : ZMusicPcmSample{};
+  const bool file = definition.filename != nullptr;
+  const bool available = file ? loadPcmFile(pcmPath(folder, name), key)
+                              : zpdCache->samples[definition.source_key].size != 0;
+  if (!available) return false;
+  const ZMusicPcmSample sample = zpdCache->samples[file ? key : definition.source_key];
+  if (definition.volume || mixing || definition.cut_offset || definition.cut_size ||
+      definition.reverse || definition.fade_mode) {
+    const bool pcm16 = file && name.length() >= 4 &&
+                       name.substring(name.length() - 4).equalsIgnoreCase(".P16");
+    if ((!mixing || mix.size) && processSample(definition, sample, mix, pcm16, outputOffset))
+      return true;
+    zpdCache->samples[key] = old;
+    zpdCache->decodedOffsets[key] = oldDecoded;
+    zpdCache->sourceSize = outputOffset;
+    return false;
+  }
+  if (!file) {
+    zpdCache->samples[key] = sample;
+    zpdCache->decodedOffsets[key] = zpdCache->decodedOffsets[definition.source_key];
+    invalidateZMusicPcmCache();
+  }
+  return true;
+}
+
+struct SampleImport {
+  String& label;
+  const uint8_t* block;
+  bool definedByBlock[ZMUSIC_ZPD_SAMPLES] = {};
+  bool cacheReady;
+  bool hasData;
+
+  SampleImport(String& label, const uint8_t* block, bool ready)
+      : label(label), block(block), cacheReady(ready), hasData(ready) {
+    if (ready) {
+      for (unsigned key = 0; key < ZMUSIC_ZPD_SAMPLES; ++key)
+        definedByBlock[key] = zpdCache->samples[key].size != 0;
+    }
+  }
+
+  void read(const uint8_t* data, size_t size, const String& folder, unsigned depth = 0,
+            bool beforeBlock = false) {
+    size_t cursor = 0;
+    ZMusicSampleDefinition definition;
+    const uint8_t* list;
+    while (zmusic_next_pcm_record(data, size, &cursor, &definition, &list)) {
+      const bool overwrittenByBlock = data ? beforeBlock : block && definition.record < block;
+      if (list) {
+        if (*list) readList(folder, list, depth, overwrittenByBlock);
+        continue;
+      }
+      // 共通コマンドで後から読み込んだ ZPD に同じキーがあれば、そちらを使う。
+      if (overwrittenByBlock && definedByBlock[definition.key]) continue;
+      const uint8_t* file = definition.filename;
+      const String name = file ? pcmFilename(file, std::strlen(reinterpret_cast<const char*>(file)))
+                               : String(definition.source_key);
+      if (!cacheReady && allocatePcmCache()) {
+        resetPcmCache();
+        cacheReady = true;
+      }
+      const bool loaded = cacheReady && applySampleDefinition(definition, folder, name);
+      if (!loaded) Serial.printf("Z-MUSIC PCM: cannot define key %u from %s\n", definition.key,
+                                 name.c_str());
+      if (label.isEmpty()) label = loaded ? name : name + " (missing)";
+      hasData |= loaded;
+    }
+  }
+
+  void readList(const String& folder, const uint8_t* list, unsigned depth, bool beforeBlock) {
+    String name = pcmFilename(list, std::strlen(reinterpret_cast<const char*>(list)));
+    if (name.lastIndexOf('.') <= name.lastIndexOf('/')) name += ".CNF";
+    const String path = pcmPath(folder, name);
+    if (depth >= 8) {
+      Serial.printf("Z-MUSIC ADPCM_LIST: too many nested lists at %s\n", path.c_str());
+      return;
+    }
+    File file = SD.open(path);
+    const size_t size = file && !file.isDirectory() ? file.size() : 0;
+    if (!size || size > MAX_ZMD_SIZE) {
+      Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
+      return;
+    }
+    using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
+    Buffer source(static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+                  heap_caps_free);
+    Buffer compiled(static_cast<uint8_t*>(heap_caps_malloc(MAX_ZMD_SIZE,
+                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+                    heap_caps_free);
+    if (!source || !compiled || file.read(source.get(), size) != size) {
+      Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
+      return;
+    }
+    file.close();
+    unsigned line;
+    const char* error;
+    const size_t compiledSize = compileZms(source.get(), size, compiled.get(), MAX_ZMD_SIZE,
+                                           line, error, nullptr);
+    if (!compiledSize) {
+      Serial.printf("Z-MUSIC ADPCM_LIST: %s:%u: %s\n", path.c_str(), line, error);
+      return;
+    }
+    source.reset();
+    // 原版の self_output はリストを開く前後でカレントディレクトリを変えない。
+    read(compiled.get(), compiledSize, folder, depth + 1, beforeBlock);
+  }
+};
 
 bool decodeAdpcmSamples() {
   bool needed[ZMUSIC_ZPD_SAMPLES];
@@ -292,24 +548,9 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
     }
   }
 
-  bool cacheReady = hasData;
-  for (unsigned key = 0; key < ZMUSIC_ZPD_SAMPLES; ++key) {
-    const uint8_t* file = zmusic_sample_file(key);
-    if (!file) continue;
-    // 共通コマンドで後から読み込んだ ZPD に同じキーがあれば、そちらを使う。
-    if (reference && file < reference && cacheReady && zpdCache->samples[key].size) continue;
-    const String name = pcmFilename(file, std::strlen(reinterpret_cast<const char*>(file)));
-    const String path = pcmPath(folder, name);
-    if (!cacheReady && allocatePcmCache()) {
-      resetPcmCache();
-      cacheReady = true;
-    }
-    const bool loaded = cacheReady && loadPcmFile(path, key);
-    if (!loaded) Serial.printf("Z-MUSIC PCM: cannot load %s\n", path.c_str());
-    if (label.isEmpty()) label = loaded ? name : name + " (missing)";
-    hasData |= loaded;
-  }
-  if (!hasData) return label;
+  SampleImport samples(label, reference, hasData);
+  samples.read(nullptr, 0, folder);
+  if (!samples.hasData) return label;
   if (!decodeAdpcmSamples()) {
     Serial.printf("Z-MUSIC: decoded PCM exceeds capacity for %s\n", label.c_str());
     return label + " (too large)";

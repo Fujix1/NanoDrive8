@@ -121,13 +121,12 @@ static void formatTimestamp(char* buffer, size_t size, int64_t sec) {
 }
 // 回転前の液晶座標では、横向き表示の左方向が Y の増加方向になる。
 static constexpr int kVisualHeaderFontSize = 14;
-static constexpr int kVisualTimestampWidth = 32;
-static constexpr int kVisualVolumeWidth = 45;
-static constexpr int kVisualVolumeY = kVisualTimestampWidth + 3;
-static constexpr int kVisualVolumeLeftShift = 3;
-static constexpr int kVisualTempoY = 86;
+static constexpr int kVisualTimestampWidth = 36;
+static constexpr int kVisualVolumeWidth = 37;
+static constexpr int kVisualVolumeY = kVisualTimestampWidth;
+static constexpr int kVisualTempoY = 78;
 static constexpr int kVisualTempoWidth = 36;
-static constexpr int kVisualShuffleY = 122;
+static constexpr int kVisualShuffleY = 114;
 
 // 時刻文字列の最大桁数にも収まる幅を取り、3 項目で使い回す。
 static constexpr int kVisualHeaderWorkWidth = 24 * kVisualHeaderFontSize;
@@ -234,8 +233,7 @@ static void pushVisualSpriteToLcd(LGFX_Sprite& sprite, int x, int y) {
 }
 
 static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer, const char* text,
-                                 Align align, const unsigned char* font, size_t fontSize,
-                                 int leftShift = 0) {
+                                 Align align, const unsigned char* font, size_t fontSize) {
   if (target.width() == 0) return false;
   target.fillSprite(TFT_BLACK);
   if (text[0] != '\0') {
@@ -244,10 +242,9 @@ static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer,
     disp.render.loadFont(font, fontSize);
     disp.render.setFontSize(kVisualHeaderFontSize);
     const int width = target.height();
-    const int availableWidth = width - 2 * leftShift;
     // 桁数が増えた場合も、隣接する表示領域にかからないよう文字列の幅を収める。
     const int textWidth = static_cast<int>(disp.render.getTextWidth("%s", text));
-    const int sourceWidth = std::max(availableWidth, textWidth);
+    const int sourceWidth = std::max(width, textWidth);
     if (sourceWidth > source.width()) {
       disp.render.unloadFont();
       return false;
@@ -269,9 +266,9 @@ static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer,
 
     source.setPivot(sourceWidth / 2.0f, source.height() / 2.0f);
     const float angle = kVisualRotate180 ? 90.0f : -90.0f;
-    const float scale = static_cast<float>(availableWidth) / sourceWidth;
-    const float centerY = width / 2.0f + (kVisualRotate180 ? -leftShift : leftShift);
-    source.pushRotateZoom(&target, target.width() / 2.0f, centerY, angle, scale, 1.0f, TFT_BLACK);
+    const float scale = static_cast<float>(width) / sourceWidth;
+    source.pushRotateZoom(&target, target.width() / 2.0f, width / 2.0f, angle, scale, 1.0f,
+                          TFT_BLACK);
   }
 
   const int x = LCD_W - target.width() - 1;
@@ -2396,7 +2393,7 @@ void VisualWindow::drawVolumeCorrection(bool toFrameBuffer) {
     snprintf(caption, sizeof(caption), correction == 0 ? "%ddB" : "%+ddB", correction);
   }
   if (drawVisualHeaderText(_sprVolumeCorrection, kVisualVolumeY, toFrameBuffer, caption,
-                           Align::TopCenter, fontMain, sizeof(fontMain), kVisualVolumeLeftShift)) {
+                           Align::TopCenter, fontMain, sizeof(fontMain))) {
     _lastVolumeCorrectionDb = correction;
   }
 }

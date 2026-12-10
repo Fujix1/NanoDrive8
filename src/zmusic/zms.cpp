@@ -22,6 +22,11 @@ bool isAdpcm(int channel) {
   return channel == kAdpcmChannel || channel == kPcm8FirstChannel ||
          inRange(channel, kPcm8SecondChannel, kPcm8LastChannel);
 }
+bool isMidi(int channel) { return inRange(channel, 9, 24); }
+int channelNumber(int number, bool midiBase) {
+  if (midiBase && number <= 25) return number <= 16 ? number + 8 : number - 17;
+  return number - 1;
+}
 int pcm8Channel(int number) {
   return number == 1 ? kPcm8FirstChannel : kPcm8SecondChannel + number - 2;
 }
@@ -45,7 +50,7 @@ struct Input {
     return true;
   }
   void line() {
-    while (p != end && *p != '\n' && *p != '\r' && *p != 0x1a) ++p;
+    while (p != end && *p != '\n' && *p != '\r' && *p != 0x1a && *p != 0) ++p;
   }
   void spaces(bool sameLine = false) {
     while (p != end) {
@@ -66,26 +71,42 @@ struct Input {
     while (consume(',')) spaces();
   }
   bool done() const { return p == end || peek() == 0 || peek() == 0x1a; }
-  int number(bool sameLine = false) {
+  bool bracketWord(const char* s) {
+    Input next = *this;
+    for (; *s; ++s) {
+      next.spaces(true);
+      if (!next.consume(*s)) return false;
+    }
+    *this = next;
+    return true;
+  }
+  bool integer(uint32_t& value, bool& negative, uint32_t limit, bool sameLine) {
     spaces(sameLine);
     Input next = *this;
-    const bool negative = next.consume('-');
+    negative = next.consume('-');
     if (!negative) next.consume('+');
     const int radix = next.consume('$') ? 16 : next.consume('%') ? 2 : 10;
-    int value = 0;
+    value = 0;
     bool found = false;
     while (!next.done()) {
       const int c = upper(next.peek());
       const int n = digit(c) ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
       if (n >= radix) break;
-      if (value > (65535 - n) / radix) return kMissing;
+      if (value > (limit - n) / radix) return false;
       value = value * radix + n;
       ++next.p;
       found = true;
     }
-    if (!found) return kMissing;
+    if (!found) return false;
     *this = next;
-    return negative ? -value : value;
+    return true;
+  }
+
+  int number(bool sameLine = false) {
+    uint32_t value;
+    bool negative;
+    if (!integer(value, negative, 65535, sameLine)) return kMissing;
+    return negative ? -static_cast<int>(value) : static_cast<int>(value);
   }
 };
 
@@ -116,6 +137,31 @@ struct Output {
   }
 };
 
+bool writeMidiBytes(Output& out, Input& in, unsigned directMax, bool sameLine,
+                    unsigned& checksum) {
+  for (;;) {
+    while (in.consume(',')) in.spaces(sameLine);
+    uint32_t value;
+    bool negative;
+    if (!in.integer(value, negative, UINT32_MAX, sameLine)) {
+      if (digit(in.peek()) || in.peek() == '$' || in.peek() == '%') return false;
+      break;
+    }
+    if (negative) return false;
+    if (value <= directMax) {
+      out.put(value);
+      checksum += value;
+    } else {
+      for (uint32_t rest = value; rest; rest >>= 7) {
+        out.put(rest & 127);
+        checksum += rest & 127;
+      }
+    }
+    in.spaces(sameLine);
+  }
+  return !out.full;
+}
+
 struct Repeat {
   size_t start, exitOffset;
   bool finalEnding;
@@ -132,6 +178,7 @@ struct Track {
   Output* out;
   int whole;
   bool adpcm;
+  bool midi;
   const uint8_t* trackNumbers;
   int octave = 4;
   int length = 48;
@@ -146,6 +193,9 @@ struct Track {
   int volumeLevel = 127;
   int relativeVolume = 1;
   int relativeVelocity = 1;
+  bool midiChannelBase = false;
+  bool relativeVolumeIsVelocity = false;
+  bool debugMarkers = false;
   uint8_t velocities[16] = {};
   unsigned velocityCount = 0, velocityIndex = 0;
   bool velocityEnabled = false;
@@ -159,8 +209,8 @@ struct Track {
   int tupletRemainder = 0;
   bool inTuplet = false;
 
-  Track(Output& dest, int wholeTicks, bool isAdpcmTrack, const uint8_t* numbers)
-      : out(&dest), whole(wholeTicks), adpcm(isAdpcmTrack), trackNumbers(numbers),
+  Track(Output& dest, int wholeTicks, int channel, const uint8_t* numbers)
+      : out(&dest), whole(wholeTicks), adpcm(isAdpcm(channel)), midi(isMidi(channel)), trackNumbers(numbers),
         length(wholeTicks / 4) {}
 
   int duration(Input& in, int defaultTicks) {
@@ -200,8 +250,10 @@ struct Track {
   }
 
   int pitch(Input& in, int letter) const {
+    in.spaces(true);
     int accidental = in.consume('!') ? 0 : keySignature[letter - 'A'];
     for (;;) {
+      in.spaces(true);
       if (in.consume('+') || in.consume('#')) ++accidental;
       else if (in.consume('-')) --accidental;
       else break;
@@ -311,10 +363,11 @@ struct Track {
       Input immediate = in;
       immediate.spaces(true);
       if (immediate.consume('*') && immediate.number(true) == 0) {
+        NoteModifiers modifiers;
+        if (!readNoteModifiers(immediate, modifiers)) return false;
         immediate.spaces();
         const bool tied = immediate.consume('&');
-        if (rest) restoreVelocity();
-        else applyVelocity();
+        applyNoteVelocity(modifiers, rest);
         out->bytes({tied ? 0xcdu : 0xadu, static_cast<unsigned>(code)});
         in = immediate;
         lastGate = 0;
@@ -384,6 +437,7 @@ struct Track {
   }
 
   bool portamento(Input& in) {
+    if (adpcm) return false;
     const int source = portamentoKey(in, false);
     if (!inRange(source, 0, 127)) return false;
     int innerLength = 0;
@@ -413,7 +467,7 @@ struct Track {
     if (!inRange(originalStep, 1, 32767) || !inRange(portamentoDelay, 0, originalStep - 1))
       return false;
     int step = originalStep;
-    int delta = (target - source) * 64;
+    int delta = (target - source) * (midi ? 683 : 64);
     if (inTuplet) {
       const int assignedStep = nextTupletStep();
       if (out->data) {
@@ -446,6 +500,7 @@ struct Track {
   }
 
   bool chord(Input& in) {
+    if (adpcm) return false;
     const int savedOctave = octave;
     unsigned keys[8] = {255, 255, 255, 255, 255, 255, 255, 255};
     unsigned count = 0;
@@ -500,6 +555,7 @@ struct Track {
 
   bool repeat(Input& in, int c) {
     if (inTuplet) return false;
+    if (c == '|') in.spaces(true);
     if (c == '|' && in.consume(':')) {
       int count = in.number();
       if (count == kMissing) count = 2;
@@ -512,7 +568,7 @@ struct Track {
       const int iteration = in.number();
       // 原版では繰り返し外の分岐は、オフセット0のため通過する。
       if (!repeatDepth || repeats[repeatDepth - 1].finalEnding)
-        return iteration == kMissing || inRange(iteration, 1, 255);
+        return iteration == kMissing || inRange(iteration, 0, 255);
       Repeat& frame = repeats[repeatDepth - 1];
       if (!frame.exitOffset && frame.endingsLeft == 1 && iteration == static_cast<int>(frame.count)) {
         // 最終分岐の本文に入る時点でリピートを閉じる。末尾の :| は省略可能。
@@ -523,7 +579,7 @@ struct Track {
         return true;
       }
       const bool skipLast = iteration == kMissing;
-      if (!skipLast && !inRange(iteration, 1, 255)) return false;
+      if (!skipLast && !inRange(iteration, 0, 255)) return false;
       if (!skipLast && !frame.endingsLeft) frame.endingsLeft = frame.count;
       out->put(skipLast ? 0xc4 : 0xc3);
       if (!skipLast) out->put(iteration);
@@ -552,30 +608,32 @@ struct Track {
   }
 
   bool bracket(Input& in) {
-    in.spaces();
-    if (in.consume('!') || in.consume('@') || in.word("END")) {
-      // デバッグ用マーカー。原版の通常コンパイルでもデータを出力しない。
-      in.spaces();
-      return in.consume(']');
-    }
+    if (inTuplet) return false;
+    in.spaces(true);
     int command = 0;
-    if (in.word("DO")) {
+    if (in.consume('!')) {
+      if (debugMarkers) command = 11;
+    } else if (in.consume('@')) {
+      if (debugMarkers) command = 12;
+    } else if (in.bracketWord("END")) {
+      if (debugMarkers) command = 0xff;
+    } else if (in.bracketWord("DO")) {
       command = 9;
-    } else if (in.word("LOOP")) {
+    } else if (in.bracketWord("LOOP")) {
       command = 10;
-    } else if (in.word("D.C.")) {
+    } else if (in.bracketWord("D.C.")) {
       command = 3;
-    } else if (in.word("SEGNO") || in.consume('$')) {
+    } else if (in.bracketWord("SEGNO") || in.consume('$')) {
       command = 4;
-    } else if (in.word("D.S.")) {
+    } else if (in.bracketWord("D.S.")) {
       command = 5;
-    } else if (in.word("CODA")) {
+    } else if (in.bracketWord("CODA")) {
       command = 6;
-    } else if (in.word("TOCODA") || in.consume('*')) {
+    } else if (in.bracketWord("TOCODA") || in.consume('*')) {
       command = 7;
-    } else if (in.word("FINE") || in.consume('^')) {
+    } else if (in.bracketWord("FINE") || in.consume('^')) {
       command = 8;
-    } else if (in.word("K.SIGN")) {
+    } else if (in.bracketWord("K.SIGN")) {
       for (int& offset : keySignature) offset = 0;
       int offset = 0;
       in.spaces();
@@ -594,7 +652,8 @@ struct Track {
     }
     in.spaces();
     if (!in.consume(']')) return false;
-    if (command) out->bytes({0xc0, static_cast<unsigned>(command)});
+    if (command == 0xff) out->put(0xff);
+    else if (command) out->bytes({0xc0, static_cast<unsigned>(command)});
     return true;
   }
 
@@ -607,6 +666,20 @@ struct Track {
       in.separators();
     } while (digit(in.peek()) || in.peek() == '$' || in.peek() == '%');
     lastGate = 0;
+    return !out->full;
+  }
+
+  bool workWrite(Input& in) {
+    restoreVelocity();
+    const int address = in.number(true);
+    in.spaces(true);
+    if (in.consume(',')) in.spaces(true);
+    const int sign = in.peek();
+    const int value = in.number(true);
+    if (!inRange(address, 0, 255) || !inRange(value, -255, 255) ||
+        ((sign == '+' || sign == '-') && value == 0)) return false;
+    out->bytes({sign == '+' ? 0xd7u : sign == '-' ? 0xd8u : 0xd5u,
+                static_cast<unsigned>(address), static_cast<unsigned>(value < 0 ? -value : value)});
     return !out->full;
   }
 
@@ -714,6 +787,121 @@ struct Track {
     return !out->full;
   }
 
+  bool amplitudeModulation(Input& in, int first) {
+    if (adpcm || (first != kMissing && !inRange(first, -127, 127))) return false;
+    in.spaces(true);
+    const bool comma = in.consume(',');
+    in.spaces(true);
+    Input next = in;
+    if (!(comma && first == kMissing) && in.peek() != ',' && next.number(true) == kMissing) {
+      if (first == kMissing || first == 0) out->bytes({0xbc, 0});
+      else out->bytes({0xae, static_cast<uint8_t>(first)});
+      return true;
+    }
+
+    uint8_t levels[8] = {};
+    unsigned mask = first == kMissing ? 0 : 1;
+    int previous = first == kMissing ? 0 : first;
+    levels[0] = static_cast<uint8_t>(previous);
+    for (unsigned i = 1; i < sizeof(levels); ++i) {
+      in.spaces(true);
+      const int sign = in.peek();
+      const int value = in.number(true);
+      const int level = value == kMissing ? 0 : value + ((sign == '+' || sign == '-') ? previous : 0);
+      if (!inRange(level, -127, 127)) return false;
+      if (value != kMissing && level != previous) mask |= 1u << i;
+      levels[i] = static_cast<uint8_t>(level);
+      previous = level;
+      in.spaces(true);
+      Input remaining = in;
+      if (!in.consume(',') && remaining.number(true) == kMissing) break;
+      if (i + 1 == sizeof(levels)) return false;
+    }
+    if (levels[0] == 0 && mask == 1) {
+      out->bytes({0xbc, 0});
+    } else {
+      out->bytes({0xef, mask});
+      for (const uint8_t level : levels) out->put(level);
+    }
+    return !out->full;
+  }
+
+  int nextParameter(Input& in) {
+    in.spaces(true);
+    in.consume(',');
+    return in.number(true);
+  }
+
+  bool midiSetting(Input& in, int c, bool extended, int n) {
+    if (!midi && !(extended && c == 'I')) return false;
+    switch (c) {
+      case 'I': {
+        if (extended) {
+          const int device = nextParameter(in);
+          const int model = nextParameter(in);
+          if (!inRange(n, 0, 127) || !inRange(device, 0, 127) || !inRange(model, 0, 127))
+            return false;
+          out->bytes({0xeb, static_cast<unsigned>(n), static_cast<unsigned>(device),
+                      static_cast<unsigned>(model)});
+        } else if (n > 127) {
+          out->bytes({0xd3, static_cast<unsigned>(n >> 7) & 127, static_cast<unsigned>(n) & 127});
+        } else {
+          const int low = nextParameter(in);
+          if ((n != kMissing && n < 0) || (low != kMissing && !inRange(low, 0, 127))) return false;
+          out->bytes({0xd3, n == kMissing ? 0u : static_cast<unsigned>(n),
+                      low == kMissing ? 0u : static_cast<unsigned>(low)});
+        }
+        return true;
+      }
+      case 'M': case 'E': {
+        const int second = nextParameter(in);
+        const int third = c == 'E' ? nextParameter(in) : kMissing;
+        if (n == kMissing && second == kMissing && third == kMissing) return false;
+        if ((n != kMissing && !inRange(n, 0, c == 'M' ? 2 : 127)) ||
+            (second != kMissing && !inRange(second, 0, c == 'M' ? 1 : 127)) ||
+            (third != kMissing && !inRange(third, 0, 127))) return false;
+        out->bytes({c == 'M' ? 0x99u : 0xedu,
+                    n == kMissing ? 255u : static_cast<unsigned>(n),
+                    second == kMissing ? 255u : static_cast<unsigned>(second)});
+        if (c == 'E') out->put(third == kMissing ? 255u : static_cast<unsigned>(third));
+        return true;
+      }
+      case 'G':
+        if (!inRange(n, 0, 127)) return false;
+        out->bytes({0xa8, static_cast<unsigned>(n)});
+        return true;
+      case 'J':
+        if (n != kMissing && !inRange(n, 0, 255)) return false;
+        out->bytes({0xc5, n == kMissing ? 0u : static_cast<unsigned>(n)});
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool midiData(Input& in, int c, bool extended) {
+    if (!midi || (inTuplet && c == 'X')) return false;
+    const unsigned command = c == 'Y' ? 0xd2 : extended ? 0xec : 0xea;
+    out->put(command);
+    const size_t size = out->pos;
+    if (command == 0xec) out->word(0);
+    const size_t start = out->pos;
+    unsigned checksum = 0;
+    if (!writeMidiBytes(*out, in, command == 0xec ? 255 : 127, true, checksum)) return false;
+    const size_t count = out->pos - start;
+    if (!count || count > 65535) return false;
+    if (command == 0xec) {
+      out->patchWord(size, count);
+    } else if (command == 0xea) {
+      out->bytes({(128u - checksum) & 127u, 0xff});
+    } else if (count == 3) {
+      out->put(0xff);
+    } else if (count != 4) {
+      return false;
+    }
+    return !out->full;
+  }
+
   bool detune(Input& in, int source, bool midiUnits) {
     in.spaces();
     const int target = in.consume(',') ? in.number() : kMissing;
@@ -755,6 +943,7 @@ struct Track {
     static constexpr unsigned volume[] = {
         85, 87, 90, 93, 95, 98, 101, 103, 106, 109, 111, 114, 117, 119, 122, 125, 127};
     if (c == 'Z') return extended ? aftertouch(in) : velocitySequence(in);
+    if (c == 'X' || (extended && c == 'Y')) return midiData(in, c, extended);
     if (c == 'L') {
       if (inTuplet) return false;
       in.spaces();
@@ -771,14 +960,14 @@ struct Track {
       length = ticks;
       return true;
     }
-    in.spaces();
+    in.spaces(true);
     const int sign = in.peek();
-    const int n = in.number();
+    const int n = in.number(true);
     switch (c) {
       case '@':
       case 'I':
-        if (extended) return false;
-        if (!inRange(n, 1, adpcm ? 4 : 200)) return false;
+        if (c == 'I' && (extended || midi)) return midiSetting(in, c, extended, n);
+        if (!inRange(n, 1, adpcm ? 4 : midi ? 128 : 200)) return false;
         out->bytes({0xa0, static_cast<unsigned>(n)});
         return true;
       case 'O':
@@ -827,14 +1016,14 @@ struct Track {
         if (!inRange(n, 0, extended ? 127 : 16)) return false;
         restoreVelocity();
         if (extended) volumeLevel = n;
-        else if (adpcm) volumeLevel = n ? n * 8 - 1 : 0;
+        else if (adpcm || midi) volumeLevel = n ? n * 8 - 1 : 0;
         else volumeLevel = volume[n];
-        if (!adpcm) volumeLevel = volumeLevel * fmMasterVolume / 255;
+        if (!adpcm && !midi) volumeLevel = volumeLevel * fmMasterVolume / 255;
         out->bytes({0xb6, static_cast<unsigned>(127 - volumeLevel)});
         return true;
       case 'W':
       case 'J':
-        if (extended) return false;
+        if (extended) return c == 'J' && midiSetting(in, c, true, n);
         if (c == 'W' && n == kMissing) {
           out->put(0x83);
           return true;
@@ -861,14 +1050,11 @@ struct Track {
         out->bytes({0xac, n == kMissing || n == 0 ? 0u : 255u});
         return true;
       case 'M':
-        return extended && pitchModulation(in, n);
+        return extended ? pitchModulation(in, n) : midiSetting(in, c, false, n);
+      case 'E': case 'G':
+        return extended && midiSetting(in, c, true, n);
       case 'A':
-        in.spaces();
-        if (!extended || (n != kMissing && !inRange(n, -127, 127)) || in.peek() == ',')
-          return false;
-        if (n == kMissing || n == 0) out->bytes({0xbc, 0});
-        else out->bytes({0xae, static_cast<uint8_t>(n)});
-        return true;
+        return extended && amplitudeModulation(in, n);
       case 'C': {
         if (!extended) return false;
         in.spaces();
@@ -899,11 +1085,15 @@ struct Track {
         velocityEnabled = n != kMissing && (n & 16) != 0 && velocityCount != 0;
         out->bytes({0xc7, n == kMissing ? 0u : static_cast<unsigned>(n)});
         return true;
-      case 'N':
-        if (!inRange(n, 1, 32) || (n > 8 && !isAdpcm(n - 1))) return false;
-        adpcm = isAdpcm(n - 1);
-        out->bytes({0xa3, static_cast<unsigned>(n - 1)});
+      case 'N': {
+        if (!inRange(n, 1, 32)) return false;
+        const int channel = channelNumber(n, !extended && midiChannelBase);
+        adpcm = isAdpcm(channel);
+        if (isMidi(channel)) return false;
+        midi = false;
+        out->bytes({0xa3, static_cast<unsigned>(channel)});
         return true;
+      }
       case 'S':
       case 'H': {
         in.spaces();
@@ -940,6 +1130,11 @@ struct Track {
         restoreVelocity();
         in.separators();
         const int value = in.number();
+        if (midi) {
+          if (!inRange(value, 0, 255)) return false;
+          out->bytes({0xb5, static_cast<unsigned>(n), static_cast<unsigned>(value)});
+          return true;
+        }
         if (n == 2) {
           if (!inRange(value, 0, 511)) return false;
           out->put(0x9b);
@@ -975,11 +1170,24 @@ struct Track {
         if (extended || (n != kMissing && !inRange(n, 0, 127))) return false;
         restoreVelocity();
         if (n != kMissing) relativeVolume = n;
-        const int change = adpcm ? relativeVolume : relativeVolume * fmMasterVolume / 255;
+        int repetitions = 1;
+        in.spaces(true);
+        while (in.peek() == c) {
+          Input next = in;
+          ++next.p;
+          Input argument = next;
+          if (argument.number(true) != kMissing) break;
+          in = next;
+          in.spaces(true);
+          ++repetitions;
+        }
+        const int amount = relativeVolume * repetitions;
+        const int change = adpcm || midi ? amount : amount * fmMasterVolume / 255;
         volumeLevel += c == '~' ? change : -change;
         if (volumeLevel < 0) volumeLevel = 0;
         else if (volumeLevel > 127) volumeLevel = 127;
-        out->bytes({c == '~' ? 0xaau : 0xabu, static_cast<unsigned>(change)});
+        const unsigned command = (relativeVolumeIsVelocity ? 0xcau : 0xaau) + (c == '_');
+        out->bytes({command, static_cast<unsigned>(change)});
         return true;
       }
       case '\\':
@@ -1035,6 +1243,8 @@ struct Track {
       case '|': case ':': restoreVelocity(); return repeat(in, c);
       case '[': restoreVelocity(); return bracket(in);
       case ';': restoreVelocity(); return directData(in);
+      case '?': return workWrite(in);
+      case '"': return setting(in, 'J', true);
       case '{': return tuplet(in);
       case '(': return portamento(in);
       case '\'': return chord(in);
@@ -1045,6 +1255,7 @@ struct Track {
         return true;
       case '`': out->put(0xbf); return true;
       case '@': {
+        in.spaces(true);
         const int next = upper(in.peek());
         if (!inRange(next, 'A', 'Z')) return setting(in, '@', false);
         ++in.p;
@@ -1064,10 +1275,21 @@ struct Track {
 };
 
 struct Compiler {
-  enum RolandSetup { Exclusive, Sc55Init, Mt32Init, Sc55Reverb, Sc55Reserve, Mt32Patch };
+  enum RolandSetup {
+    Exclusive, Sc55Init, Sc55Reverb, Sc55Chorus, Sc55Reserve,
+    Mt32Init, Mt32Patch, Mt32Reserve, Mt32Reverb, Mt32PartSetup
+  };
+  enum DeviceCommand {
+    Sc55Part, Sc55Drum, Sc55Display, Sc55Print,
+    Mt32Drum, Mt32Common, Mt32Partial, Mt32Print,
+    U220Setup, U220Common, U220Drum, U220Part, U220Timbre, U220DrumInst, U220Print,
+    M1Channels, M1Part, M1Effect, M1Print, M1Send
+  };
   Input source;
   Output writer;
   int channel[kTrackCount];
+  uint8_t assignmentOrder[kTrackCount];
+  unsigned assignmentCount = 0;
   uint8_t trackNumbers[kTrackCount];
   bool hasMml[kTrackCount] = {};
   bool hasVoices = false;
@@ -1076,12 +1298,16 @@ struct Compiler {
   int fmMasterVolume = 255;
   int sc55Device = 0x10;
   int mt32Device = 0x10;
+  int u220Device = 0x10;
+  int m1Device = 0x30;
+  uint8_t m1Song[96] = {};
+  uint8_t m1Effects[25] = {
+      0x0b, 0, 0x1e, 0x1e, 0x19, 0x19, 0, 0, 0x1f, 0x3c, 9, 3, 0,
+      0x0a, 0, 0, 0, 0x1a, 0, 0x28, 0x32, 0x1c, 0, 0, 0};
   int rolandDevice = 0x10;
   int rolandModel = 0x16;
   bool unassignedMml = false;
   bool midiChannelBase = false;
-  int whole = kWholeNoteTicks;
-  int nextAdpcm = 1;
   int sampleBank = 0;
   const uint8_t* errorAt = nullptr;
   const char* error = nullptr;
@@ -1119,18 +1345,104 @@ struct Compiler {
       }
       return 0;  // (a... はポルタメントの場合もある。
     }
-    return strchr("IMOPSTVZ@", c) ? c : 0;
+    if (c == 'C' || c == 'D' || c == 'E' || c == 'F') {
+      do {
+        in.number();
+        in.spaces();
+      } while (in.consume(','));
+      return in.peek() == ')' ? c : 0;
+    }
+    return strchr("IMOPQRSTUVXZ@", c) ? c : 0;
+  }
+
+  bool commonMidiData(Input& in, bool exclusive, bool emit) {
+    Output counter(nullptr, writer.capacity);
+    Output& out = emit ? writer : counter;
+    out.put(0x18);
+    const size_t lengthOffset = out.pos;
+    out.word(0);
+    if (exclusive) out.put(0xf0);
+    if (exclusive) {
+      in.separators();
+      while (!in.done() && in.peek() != '}') {
+        if (in.peek() == '"' || in.peek() == '\'') {
+          const int quote = *in.p++;
+          while (!in.done() && in.peek() != quote && in.peek() != '\r' && in.peek() != '\n')
+            out.put(*in.p++);
+          if (!in.consume(quote)) return false;
+        } else {
+          const int value = in.number();
+          if (!inRange(value, 0, 65535)) return false;
+          if (value > 127) out.put(value >> 7);
+          out.put(value & 127);
+        }
+        in.separators();
+      }
+    } else {
+      unsigned checksum = 0;
+      if (!writeMidiBytes(out, in, 255, false, checksum)) return false;
+      if (!in.done() && in.peek() != '}') return false;
+    }
+    const size_t length = out.pos - lengthOffset - 2 - (exclusive ? 1 : 0);
+    if (exclusive) out.put(0xf7);
+    const size_t size = length + (exclusive ? 2 : 0);
+    if (out.full || size > 65535) return false;
+    if (!length) {
+      out.pos = lengthOffset - 1;
+    } else {
+      out.patchWord(lengthOffset, size);
+      if (emit) hasMidiSetup = true;
+    }
+    return true;
   }
 
   bool directive(Input& in, bool emit) {
+    static constexpr struct {
+      const char* name;
+      DeviceCommand command;
+    } deviceCommands[] = {
+        {"SC55_PART_SETUP", Sc55Part}, {"SC55_DRUM_SETUP", Sc55Drum},
+        {"SC55_DISPLAY", Sc55Display}, {"SC55_PRINT", Sc55Print},
+        {"MT32_DRUM_SETUP", Mt32Drum}, {"MT32_COMMON", Mt32Common},
+        {"MT32_PARTIAL", Mt32Partial}, {"MT32_PRINT", Mt32Print},
+        {"U220_SETUP", U220Setup}, {"U220_COMMON", U220Common},
+        {"U220_DRUM_SETUP", U220Drum}, {"U220_PART_SETUP", U220Part},
+        {"U220_TIMBRE", U220Timbre}, {"U220_DRUM_INST", U220DrumInst},
+        {"U220_PRINT", U220Print}, {"M1_MIDI_CH", M1Channels},
+        {"M1_PART_SETUP", M1Part}, {"M1_EFFECT_SETUP", M1Effect},
+        {"M1_PRINT", M1Print}, {"SEND_TO_M1", M1Send}};
+    for (const auto& entry : deviceCommands) {
+      if (in.word(entry.name)) return deviceDirective(in, emit, entry.command);
+    }
+    if (in.word("PRINT")) {
+      const uint8_t* message;
+      size_t length;
+      if (!quotedText(in, message, length, true)) return false;
+      if (emit) {
+        hasSetup = true;
+        writer.put(0x61);
+        for (size_t i = 0; i < length; ++i) writer.put(message[i]);
+        writer.bytes({0x0d, 0x0a, 0});
+      }
+      return !writer.full;
+    }
     if (in.word("WAVE_FORM")) return waveform(in, emit);
     if (in.word("FM_VSET")) return voice(in, '@', true, emit);
     if (in.word("ROLAND_EXCLUSIVE")) return rolandSetup(in, emit, Exclusive);
     if (in.word("SC55_INIT")) return rolandSetup(in, emit, Sc55Init);
     if (in.word("MT32_INIT")) return rolandSetup(in, emit, Mt32Init);
     if (in.word("SC55_REVERB")) return rolandSetup(in, emit, Sc55Reverb);
+    if (in.word("SC55_CHORUS")) return rolandSetup(in, emit, Sc55Chorus);
     if (in.word("SC55_V_RESERVE")) return rolandSetup(in, emit, Sc55Reserve);
     if (in.word("MT32_PATCH")) return rolandSetup(in, emit, Mt32Patch);
+    if (in.word("MT32_P_RESERVE")) return rolandSetup(in, emit, Mt32Reserve);
+    if (in.word("MT32_REVERB")) return rolandSetup(in, emit, Mt32Reverb);
+    if (in.word("MT32_PART_SETUP")) return rolandSetup(in, emit, Mt32PartSetup);
+    const bool exclusive = in.word("EXCLUSIVE");
+    if (exclusive || in.word("MIDI_DATA")) {
+      in.spaces();
+      return in.consume('{') && commonMidiData(in, exclusive, emit) && in.consume('}');
+    }
     const uint8_t* start = in.p;
     in.line();
     Input args = {start, in.p};
@@ -1160,12 +1472,20 @@ struct Compiler {
       const int bank = args.number();
       args.spaces();
       if (!inRange(bank, 1, ZMUSIC_ZPD_SAMPLES / 128) || !args.done()) return false;
-      if (emit) sampleBank = (bank - 1) * 128;
+      sampleBank = (bank - 1) * 128;
       return true;
     }
-    if (args.consume('O')) return sampleFile(args, emit);
+    if (args.word("ERASE")) {
+      // ZPCNV の指示。ZMS のコンパイルでは何も出力しない。
+      return true;
+    }
+    if (args.consume('O')) {
+      const int key = sampleKey(args);
+      return sampleFile(args, emit, key);
+    }
     const bool blockData = args.word("ADPCM_BLOCK_DATA");
-    if (!blockData && !args.word("ADPCM_LIST")) return false;
+    const bool midiDump = !blockData && args.word("MIDI_DUMP");
+    if (!blockData && !midiDump && !args.word("ADPCM_LIST")) return false;
     args.spaces();
     if (args.consume('=')) args.spaces();
     const bool quoted = args.consume('"');
@@ -1174,16 +1494,371 @@ struct Compiler {
     const uint8_t* end = args.p;
     if (name == end || (quoted && !args.consume('"'))) return false;
     if (emit) {
-      hasSetup = true;
-      writer.put(blockData ? 0x63 : 0x60);
+      if (midiDump) hasMidiSetup = true;
+      else hasSetup = true;
+      writer.put(blockData ? 0x63 : midiDump ? 0x62 : 0x60);
       for (; name < end; ++name) writer.put(*name);
       writer.put(0);
     }
     return true;
   }
 
+  bool quotedText(Input& in, const uint8_t*& message, size_t& length, bool multiline = false) {
+    in.spaces();
+    const int quote = in.peek();
+    if (quote != '"' && quote != '\'') return false;
+    message = ++in.p;
+    while (!in.done() && in.peek() != quote &&
+           (multiline || (in.peek() != '\r' && in.peek() != '\n')))
+      ++in.p;
+    length = in.p - message;
+    return in.consume(quote);
+  }
+
+  bool openParameters(Input& in) {
+    in.separators();
+    if (in.consume('=')) in.spaces();
+    return in.consume('{');
+  }
+
+  bool numericParameters(Input& in, uint8_t* data, size_t minimum, size_t maximum,
+                         size_t& size) {
+    size = 0;
+    for (in.separators(); !in.consume('}'); in.separators()) {
+      const int value = in.number();
+      if (size >= maximum || !inRange(value, -128, 255)) return false;
+      data[size++] = value;
+    }
+    return size >= minimum;
+  }
+
+  bool deviceId(Input& in, bool emit, int& saved) {
+    in.separators();
+    const int id = in.number();
+    if (id == kMissing) return true;
+    if (!inRange(id, 0, 127)) return false;
+    if (emit) saved = id;
+    return true;
+  }
+
+  bool emitMidi(const Output& payload, bool emit) {
+    if (payload.full) return false;
+    if (emit && payload.pos) {
+      hasMidiSetup = true;
+      writer.put(0x18);
+      writer.word(payload.pos);
+      for (size_t i = 0; i < payload.pos; ++i) writer.put(payload.data[i]);
+    }
+    return !writer.full;
+  }
+
+  void rolandPacket(Output& out, unsigned device, unsigned model, unsigned address,
+                    const uint8_t* data, size_t size, bool sc55Drum = false) {
+    const unsigned high = address >> 16;
+    const unsigned middle = (address >> 8) & 255;
+    const unsigned low = address & 255;
+    out.bytes({0xf0, 0x41, device, model, 0x12, high, middle, low});
+    unsigned checksum = high + middle + low;
+    for (size_t i = 0; i < size; ++i) {
+      checksum += data[i];
+      out.put(data[i]);
+    }
+    const unsigned tail = 128 - (checksum & 127);
+    out.bytes({sc55Drum ? tail : tail & 127, 0xf7});
+  }
+
+  unsigned midiChannel(unsigned channel) { return inRange(channel, 1, 16) ? channel - 1 : 16; }
+
+  unsigned rolandOffset(unsigned offset) { return ((offset & ~127u) << 1) | (offset & 127u); }
+
+  bool sc55Parameters(Input& in, DeviceCommand command, Output& out, int first, int second) {
+    if (!openParameters(in)) return false;
+    if (command == Sc55Display) {
+      uint8_t pixels[64];
+      in.separators();
+      for (unsigned row = 0; row < 16; ++row, in.separators()) {
+        const int value = in.number();
+        if (!inRange(value, 0, 65535)) return false;
+        pixels[row] = (value >> 11) & 31;
+        pixels[row + 16] = (value >> 6) & 31;
+        pixels[row + 32] = (value >> 1) & 31;
+        pixels[row + 48] = (value & 1) << 4;
+      }
+      if (!in.consume('}')) return false;
+      rolandPacket(out, sc55Device, 0x45, 0x100100, pixels, sizeof(pixels));
+      return true;
+    }
+    uint8_t data[119];
+    size_t size;
+    if (!numericParameters(in, data, 0, command == Sc55Part ? sizeof(data) : 8, size))
+      return false;
+    if (!size) return true;
+    if (command == Sc55Drum) {
+      const unsigned start = 0x410100 + (first << 12) + second;
+      for (size_t i = 0; i < size; ++i)
+        rolandPacket(out, sc55Device, 0x42, start + i * 0x100, data + i, 1, true);
+      return true;
+    }
+    static constexpr struct { unsigned end, skip; } ranges[] = {
+        {0x1017, 0}, {0x1019, 0}, {0x1023, 0x0d}, {0x1038, 8}, {0x104c, 0x0fb4},
+        {0x200b, 5}, {0x201b, 5}, {0x202b, 5}, {0x203b, 5}, {0x204b, 5}};
+    const unsigned part = first == 10 ? 0 : first > 10 ? first - 1 : first;
+    unsigned address = 0x401002 | (part << 8);
+    size_t start = 0;
+    data[0] = midiChannel(data[0]);
+    for (const auto& range : ranges) {
+      const size_t count = range.end - (address & 0xf0ff);
+      if (count > size - start) break;
+      rolandPacket(out, sc55Device, 0x42, address, data + start, count);
+      start += count;
+      address += count + range.skip;
+      if (start == size) break;
+    }
+    if (start < size) rolandPacket(out, sc55Device, 0x42, address, data + start, size - start);
+    return true;
+  }
+
+  bool mt32Parameters(Input& in, DeviceCommand command, Output& out, int first, int second) {
+    if (!openParameters(in)) return false;
+    uint8_t data[58];
+    size_t prefix = 0;
+    if (command == Mt32Common) {
+      const uint8_t* name;
+      size_t length;
+      if (!quotedText(in, name, length) || length > 10) return false;
+      memcpy(data, name, length);
+      memset(data + length, ' ', 10 - length);
+      prefix = 10;
+    }
+    size_t size;
+    if (!numericParameters(in, data + prefix, 0, command == Mt32Partial ? 58 : 4, size))
+      return false;
+    if (!size && !prefix) return true;
+    const unsigned timbre = 0x080000 + (first - 1) * 0x200;
+    unsigned address = timbre;
+    if (command == Mt32Partial) address += rolandOffset(14 + (second - 1) * 58);
+    if (command == Mt32Drum) {
+      address = 0x030110 + (first - 24) * 4;
+      if (address & 128) address = (address & ~128u) + 0x100;
+    }
+    rolandPacket(out, mt32Device, 0x16, address, data, prefix + size);
+    return true;
+  }
+
+  bool u220Parameters(Input& in, DeviceCommand command, Output& out, int first) {
+    if (!openParameters(in)) return false;
+    uint8_t payload[64], data[26];
+    Output fields(payload, sizeof(payload));
+    const auto byte = [&fields](unsigned value) {
+      fields.bytes({value & 15, (value >> 4) & 15});
+    };
+    const auto word = [&byte](unsigned value) {
+      byte(value);
+      byte(value >> 8);
+    };
+    size_t count;
+    unsigned address;
+    if (command == U220Timbre) {
+      const uint8_t* name;
+      size_t length;
+      if (!quotedText(in, name, length) || length > 12 ||
+          !numericParameters(in, data, 26, 26, count) || !inRange(data[1], 1, 128))
+        return false;
+      for (size_t i = 0; i < 12; ++i) byte(i < length ? name[i] : ' ');
+      address = 0x020000 + rolandOffset((first - 1) * 64);
+      word((data[1] - 1) | (data[0] << 7) | (data[17] << 12));
+      byte(data[3] | (data[4] << 4));
+      byte(data[2]);
+      byte(data[5] | (data[6] << 4));
+      byte(data[7] | (data[8] << 4));
+      byte(data[10]);
+      byte(data[9]);
+      word(data[11] | (data[12] << 5) | (data[15] << 9));
+      word(data[14] | (data[13] << 5) | (data[16] << 10));
+      byte(data[23] << 4);
+      byte(data[21] | (data[20] << 4));
+      byte(data[18]);
+      byte(data[19]);
+      byte(data[22]);
+      byte(data[24] | (data[25] << 4));
+      word(0);
+    } else {
+      const size_t min = command == U220Setup ? 2 : command == U220Common ? 18 :
+                         command == U220Part ? 13 : command == U220Drum ? 7 : 2;
+      const size_t max = command == U220Setup ? 7 : command == U220DrumInst ? 20 : min;
+      if (!numericParameters(in, data, min, max, count)) return false;
+      switch (command) {
+        case U220Setup:
+          address = 0;
+          fields.bytes({14, 7, 10, static_cast<unsigned>((data[0] << 1) | data[1])});
+          if (count > 2) {
+            fields.bytes({0, 0, 0, 0});
+            byte(midiChannel(data[2]));
+          }
+          if (count > 3) {
+            fields.bytes({0, 0});
+            for (size_t i = 3; i < count; ++i) fields.put(data[i]);
+          }
+          break;
+        case U220Common:
+          address = 0x000618;
+          word(data[4] | (data[2] << 6) | (data[5] << 11));
+          word(data[8] | (data[6] << 7) | (data[0] << 13));
+          word(data[3] | (data[10] << 11));
+          word(data[9] | (data[11] << 6) | (data[7] << 12) | ((data[1] & 1) << 15));
+          for (size_t i = 12; i < 18; i += 2) word(data[i] | (data[i + 1] << 8));
+          break;
+        case U220Drum:
+          address = 0x000634;
+          byte(data[1] | (data[0] << 5));
+          byte(midiChannel(data[2]) | (data[6] << 5) | (data[5] << 6));
+          byte(data[3] | (data[4] << 7));
+          byte(0);
+          break;
+        case U220Part:
+          if (!inRange(data[0], 1, 128)) return false;
+          address = 0x000600 + rolandOffset(60 + (first - 1) * 16);
+          byte((data[0] - 1) | (data[10] << 7));
+          byte(data[1] | (data[7] << 5));
+          word(midiChannel(data[2]) | (data[8] << 5) | (data[9] << 12));
+          byte(data[3] | (data[12] << 7));
+          byte(data[4] | (data[11] << 7));
+          byte(data[5]);
+          byte(data[6]);
+          break;
+        case U220DrumInst:
+          if (!inRange(data[1], 1, 128)) return false;
+          address = 0x110000 + (first << 8);
+          --data[1];
+          for (size_t i = 0; i < count; ++i) fields.put(data[i]);
+          break;
+        default: return false;
+      }
+    }
+    if (fields.full) return false;
+    rolandPacket(out, u220Device, 0x2b, address, payload, fields.pos);
+    return true;
+  }
+
+  bool m1Directive(Input& in, bool emit, DeviceCommand command) {
+    if (command != M1Print && !deviceId(in, emit, m1Device)) return false;
+    if (command == M1Send) {
+      if (!emit) return true;
+      uint8_t data[127];
+      Output payload(data, sizeof(data));
+      m1Song[16] = 4;
+      m1Song[17] = 120;
+      m1Song[19] = 20;
+      m1Song[30] = 0;
+      memcpy(m1Song + 31, m1Effects, sizeof(m1Effects));
+      const unsigned id = m1Device;
+      payload.bytes({0xf0, 0x42, id, 0x19, 0x48, 0, 0, 0});
+      for (size_t start = 0; start < sizeof(m1Song); start += 7) {
+        unsigned high = 0;
+        size_t end = start + 7;
+        if (end > sizeof(m1Song)) end = sizeof(m1Song);
+        for (size_t i = start; i < end; ++i) high |= (m1Song[i] >> 7) << (i - start);
+        payload.put(high);
+        for (size_t i = start; i < end; ++i) payload.put(m1Song[i] & 127);
+      }
+      payload.bytes({0xf7, 0xf0, 0x42, id, 0x19, 0x4e, 6, 0, 0xf7});
+      return emitMidi(payload, true);
+    }
+    if (command == M1Print) {
+      const uint8_t* name;
+      size_t size;
+      if (!quotedText(in, name, size) || size > 10) return false;
+      if (emit && size) {
+        memcpy(m1Song + 20, name, size);
+        memset(m1Song + 20 + size, ' ', 10 - size);
+      }
+      return true;
+    }
+    uint8_t data[40];
+    const size_t limit = command == M1Channels ? 8 : command == M1Part ? 40 : sizeof(m1Effects);
+    size_t size;
+    if (!openParameters(in) || !numericParameters(in, data, limit, limit, size)) return false;
+    if (emit) {
+      if (command == M1Channels) {
+        for (size_t i = 0; i < 8; ++i) {
+          const unsigned channel = midiChannel(data[i]);
+          m1Song[i] = channel == 16 ? 0 : channel;
+          m1Song[i + 8] = channel == 16 ? 0 : 3;
+        }
+      } else if (command == M1Part) {
+        memcpy(m1Song + 56, data, size);
+      } else {
+        memcpy(m1Effects, data, size);
+      }
+    }
+    return true;
+  }
+
+  bool deviceDirective(Input& in, bool emit, DeviceCommand command) {
+    if (command >= M1Channels) return m1Directive(in, emit, command);
+    in.spaces();
+    int first = 0, second = 0;
+    switch (command) {
+      case Sc55Part: case Sc55Drum: case Mt32Drum: case Mt32Common: case Mt32Partial:
+      case U220Part: case U220Timbre: case U220DrumInst:
+        first = in.number();
+        if (first == kMissing) return false;
+        break;
+      default: break;
+    }
+    if (command == Sc55Drum || command == Mt32Partial) {
+      in.separators();
+      second = in.number();
+    }
+    if ((command == Sc55Part && !inRange(first, 1, 16)) ||
+        (command == Sc55Drum && (!inRange(first, 0, 1) || !inRange(second, 0, 127))) ||
+        (command == Mt32Drum && !inRange(first, 24, 87)) ||
+        ((command == Mt32Common || command == Mt32Partial) && !inRange(first, 1, 64)) ||
+        (command == Mt32Partial && !inRange(second, 1, 4)) ||
+        (command == U220Part && !inRange(first, 1, 6)) ||
+        (command == U220Timbre && !inRange(first, 1, 128)) ||
+        (command == U220DrumInst && !inRange(first, 35, 99))) return false;
+    int& id = command < Mt32Drum ? sc55Device : command < U220Setup ? mt32Device : u220Device;
+    if (!deviceId(in, emit, id)) return false;
+    uint8_t data[240];
+    Output payload(data, sizeof(data));
+    if (command == Sc55Print || command == Mt32Print || command == U220Print) {
+      in.separators();
+      const bool braced = command == U220Print && in.consume('{');
+      const uint8_t* name;
+      size_t size;
+      if (!quotedText(in, name, size) || size > (command == Sc55Print ? 32u :
+                                                command == Mt32Print ? 20u : 12u))
+        return false;
+      if (braced) {
+        in.separators();
+        if (!in.consume('}')) return false;
+      }
+      if (!size) return true;
+      if (command == U220Print) {
+        uint8_t packed[24];
+        for (size_t i = 0; i < 12; ++i) {
+          const unsigned byte = i < size ? name[i] : ' ';
+          packed[2 * i] = byte & 15;
+          packed[2 * i + 1] = byte >> 4;
+        }
+        rolandPacket(payload, id, 0x2b, 0x000600, packed, sizeof(packed));
+      } else {
+        rolandPacket(payload, id, command == Sc55Print ? 0x45 : 0x16,
+                     command == Sc55Print ? 0x100000 : 0x200000, name, size);
+      }
+    } else if (command < Mt32Drum) {
+      if (!sc55Parameters(in, command, payload, first, second)) return false;
+    } else if (command < U220Setup) {
+      if (!mt32Parameters(in, command, payload, first, second)) return false;
+    } else {
+      if (!u220Parameters(in, command, payload, first)) return false;
+    }
+    return emitMidi(payload, emit);
+  }
+
   bool rolandSetup(Input& in, bool emit, RolandSetup type) {
-    const bool mt32 = type == Mt32Init || type == Mt32Patch;
+    const bool mt32 = type >= Mt32Init;
     int& savedDevice = type == Exclusive ? rolandDevice : mt32 ? mt32Device : sc55Device;
     const int patch = type == Mt32Patch ? in.number() : 1;
     if (!inRange(patch, 1, 128)) return false;
@@ -1216,10 +1891,16 @@ struct Compiler {
       in.separators();
       if (in.consume('=')) in.spaces();
       if (!in.consume('{')) return false;
-      if (type == Sc55Reverb || type == Sc55Reserve) {
-        put(0x40); put(1); put(type == Sc55Reverb ? 0x30 : 0x10);
+      switch (type) {
+        case Sc55Reserve: put(0x40); put(1); put(0x10); break;
+        case Sc55Reverb: put(0x40); put(1); put(0x30); break;
+        case Sc55Chorus: put(0x40); put(1); put(0x38); break;
+        case Mt32Patch: put(5); put((patch - 1) / 16); put(((patch - 1) % 16) * 8); break;
+        case Mt32Reserve: put(0x10); put(0); put(4); break;
+        case Mt32Reverb: put(0x10); put(0); put(1); break;
+        case Mt32PartSetup: put(0x10); put(0); put(0x0d); break;
+        default: break;
       }
-      if (type == Mt32Patch) { put(5); put((patch - 1) / 16); put(((patch - 1) % 16) * 8); }
       unsigned values[16];
       unsigned size = 0;
       in.separators();
@@ -1237,7 +1918,8 @@ struct Compiler {
             values[size] = value;
           } else {
             if (value > 127) put(value >> 7);
-            put(value & 127);
+            if (type == Mt32PartSetup) put(inRange(value, 1, 16) ? value - 1 : 16);
+            else put(value & 127);
           }
         }
         ++size;
@@ -1259,37 +1941,119 @@ struct Compiler {
     return !writer.full;
   }
 
-  bool sampleFile(Input& args, bool emit) {
+  int sampleKey(Input& args) const {
     const int octave = args.number();
     args.spaces();
     const int letter = upper(args.peek());
-    if (!inRange(octave, -1, 9) || !inRange(letter, 'A', 'G')) return false;
+    if (!inRange(octave, -1, 9) || !inRange(letter, 'A', 'G')) return kMissing;
     ++args.p;
     int key = (octave + 1) * 12 + kSemitones[letter - 'A'];
     for (args.spaces(); args.peek() == '#' || args.peek() == '+' || args.peek() == '-';
          args.spaces()) {
       key += *args.p++ == '-' ? -1 : 1;
     }
-    if (!inRange(key, 0, 127)) return false;
+    return inRange(key, 0, 127) ? sampleBank + key : kMissing;
+  }
+
+  bool sampleFile(Input& args, bool emit, int key) {
+    if (!inRange(key, 0, ZMUSIC_ZPD_SAMPLES - 1)) return false;
     while (args.consume('=') || args.consume(',') || args.consume(':')) args.spaces();
-    Input number = args;
-    if (number.number() != kMissing || args.peek() == '.' || args.peek() == '#') return false;
+    int sourceKey = args.number();
+    if (args.consume('.') || args.consume('#')) {
+      if (!args.consume('O')) return false;
+      sourceKey = sampleKey(args);
+      if (sourceKey == kMissing) return false;
+    }
+    if (sourceKey != kMissing && !inRange(sourceKey, 0, ZMUSIC_ZPD_SAMPLES - 1)) return false;
     const uint8_t* name = args.p;
-    while (!args.done() && args.peek() > ' ' && args.peek() != ',') ++args.p;
-    const uint8_t* end = args.p;
-    args.spaces();
-    if (name == end || !args.done()) return false;
+    const uint8_t* end = name;
+    if (sourceKey == kMissing) {
+      const bool quoted = args.consume('"');
+      name = args.p;
+      while (!args.done() && (quoted ? args.peek() != '"' : args.peek() > ' ' && args.peek() != ','))
+        ++args.p;
+      end = args.p;
+      if (name == end || (quoted && !args.consume('"'))) return false;
+    }
+
+    unsigned pitch = 0, volume = 0, mix = 0xffff, delay = 0, cut = 0, size = 0;
+    unsigned reverse = 0, fadeOffset = 0, fadeMode = 0, fadeLevel = 0;
+    bool pitchSpecified = false;
+    for (args.separators(); !args.done(); args.separators()) {
+      const int command = upper(*args.p++);
+      if (command == 'R') {
+        reverse = 255;
+        continue;
+      }
+      args.spaces();
+      const int n = command == 'M' && args.consume('O') ? sampleKey(args) : args.number();
+      if (command != 'F' && !inRange(n, command == 'P' ? -12 : 0, 65535)) return false;
+      switch (command) {
+        case 'P':
+          if (!inRange(n, -12, 12)) return false;
+          pitch = n + 12;
+          pitchSpecified = true;
+          if (!volume) volume = 100;
+          break;
+        case 'V':
+          if (!inRange(n, 1, 300)) return false;
+          volume = n;
+          if (!pitchSpecified) pitch = 12;
+          break;
+        case 'M': {
+          if (n >= ZMUSIC_ZPD_SAMPLES) return false;
+          mix = n;
+          args.separators();
+          const int mixDelay = args.number();
+          if (mixDelay != kMissing) {
+            if (mixDelay < 0) return false;
+            delay = mixDelay;
+          }
+          break;
+        }
+        case 'D': delay = n; break;
+        case 'C': {
+          cut = n;
+          args.separators();
+          const int cutSize = args.number();
+          if (cutSize != kMissing && cutSize < 0) return false;
+          size = cutSize == kMissing ? 0 : cutSize;
+          if (!cut && !size) return false;
+          break;
+        }
+        case 'F': {
+          const int offset = n == kMissing ? 0 : n;
+          fadeOffset = offset < 0 ? -offset : offset;
+          fadeMode = offset < 0 ? 255 : 1;
+          args.separators();
+          const int level = args.number();
+          if (level != kMissing && !inRange(level, 0, 127)) return false;
+          fadeLevel = level == kMissing ? 0 : level;
+          break;
+        }
+        default: return false;
+      }
+    }
     if (emit) {
-      // Z-MUSIC v2 の $40。加工なしで、ファイルを指定キーへ割り当てる。
+      hasSetup = true;
       writer.put(0x40);
-      writer.word(sampleBank + key);
-      writer.bytes({0, 0, 0, 0});        // ピッチ、音量
-      writer.bytes({0, 0, 0xff, 0xff});  // ミックス位置、ミックス先
-      writer.bytes({0, 0, 0, 0});        // 切り出し位置、サイズ
-      writer.put(0);                    // 逆再生
-      writer.bytes({0, 0, 0, 0});        // フェード
-      for (; name < end; ++name) writer.put(*name);
-      writer.put(0);
+      writer.word(key);
+      writer.word(pitch);
+      writer.word(volume);
+      writer.word(delay);
+      writer.word(mix);
+      writer.word(cut);
+      writer.word(size);
+      writer.put(reverse);
+      writer.word(fadeOffset);
+      writer.bytes({fadeMode, fadeLevel});
+      if (sourceKey != kMissing) {
+        writer.word(0);
+        writer.word(sourceKey);
+      } else {
+        for (; name < end; ++name) writer.put(*name);
+        writer.put(0);
+      }
     }
     return true;
   }
@@ -1361,9 +2125,8 @@ struct Compiler {
     return true;
   }
 
-  bool assign(Input args) {
+  bool assign(Input args, bool midiBase, int& nextAdpcm, int& track, int& ch) {
     args.spaces();
-    int ch;
     // 原版の get_str_ch はチャンネル名と番号の間のハイフンを区切りとして扱う。
     if (args.word("FM")) {
       args.spaces();
@@ -1386,11 +2149,10 @@ struct Compiler {
       const int number = args.number();
       if (!inRange(number, 1, midi ? 16 : 32)) return false;
       if (midi) ch = number + 8;
-      else if (midiChannelBase && number <= 25) ch = number <= 16 ? number + 8 : number - 17;
-      else ch = number - 1;
+      else ch = channelNumber(number, midiBase);
     }
     args.separators();
-    const int track = args.number();
+    track = args.number();
     args.spaces();
     if (!inRange(track, 1, kTrackCount) || !args.done()) return false;
     // 原版の無番号アサインは PCM8 チャンネルを順に消費する。
@@ -1398,32 +2160,36 @@ struct Compiler {
     if (ch == kAdpcmChannel && nextAdpcm <= 8) {
       ch = pcm8Channel(nextAdpcm++);
     }
-    channel[track - 1] = ch;
+    --track;
     return true;
   }
 
   bool common(Input args, int type) {
-    // (S...) は ZMS 実行時の停止操作で、ZMD2 の演奏データには含めない。
-    if (type == 'S') hasSetup = true;
-    if (type == 'I' || type == 'M' || type == 'S') return true;
-    if (type == 'A') return assign(args);
+    // 演奏時・開発時の操作は ZMD2 の演奏データには含めない。
+    if (strchr("CEFIMPQRS", type)) {
+      if (type == 'S') hasSetup = true;
+      return true;
+    }
     if (type == '@' || type == 'V') return voice(args, type);
-    const int value = args.number();
+    if (type == 'X') return commonMidiData(args, false, true) && args.done();
+    int value = args.number();
     args.spaces();
     if (!args.done()) return false;
     if (type == 'B' && (value == kMissing || inRange(value, 0, 1))) {
       midiChannelBase = value == 1;
       return true;
     }
+    if (type == 'D' || type == 'U') return true;
     if (type == 'O' && inRange(value, 20, 300)) {
       writer.put(5);
       writer.word(value);
       return true;
     }
-    if (type == 'Z' && inRange(value, 1, 254)) {
-      whole = value;
-      const uint32_t base = 15000000u / whole;
-      writer.bytes({0x42, static_cast<unsigned>(whole)});
+    if (type == 'Z') {
+      if (value == kMissing) value = kWholeNoteTicks;
+      if (!inRange(value, 1, 254)) return false;
+      const uint32_t base = 15000000u / value;
+      writer.bytes({0x42, static_cast<unsigned>(value)});
       writer.word(base >> 16);
       writer.word(base);
       return true;
@@ -1434,12 +2200,24 @@ struct Compiler {
   bool scan(int trackId) {
     const bool commonPass = trackId < 0;
     fmMasterVolume = 255;
+    sampleBank = 0;
     bool selected[kTrackCount] = {};
-    Track track(writer, whole, !commonPass && isAdpcm(channel[trackId]), trackNumbers);
+    Track track(writer, kWholeNoteTicks, -1, trackNumbers);
+    int nextAdpcm = 1;
     Input in = source;
     for (in.spaces(); !in.done(); in.spaces()) {
       const uint8_t* start = in.p;
-      if ((in.peek() == '.' || in.peek() == '#') && atLineStart(start)) {
+      Input numeric = in;
+      const int sample = atLineStart(start) && (digit(in.peek()) || in.peek() == '$' ||
+                                                 in.peek() == '%') ? numeric.number(true) : kMissing;
+      numeric.spaces(true);
+      if (in.peek() >= 128 || (in.peek() == '*' && atLineStart(start))) {
+        in.line();
+      } else if (sample != kMissing && numeric.consume('=')) {
+        in.line();
+        Input args = {numeric.p, in.p};
+        if (!sampleFile(args, commonPass, sample)) return fail(start, "invalid ADPCM definition");
+      } else if ((in.peek() == '.' || in.peek() == '#') && atLineStart(start)) {
         ++in.p;
         if (!directive(in, commonPass)) return fail(start, "unsupported ZMS directive");
       } else if (const int type = controlType(in)) {
@@ -1459,8 +2237,19 @@ struct Compiler {
         }
         if (!in.consume(')')) return fail(start, "unterminated ZMS command");
         Input args = {argsStart, in.p - 1};
-        if (type == 'P') break;
-        if (type == 'T') {
+        if (type == 'A') {
+          int assignedTrack, assignedChannel;
+          if (!assign(args, commonPass ? midiChannelBase : track.midiChannelBase,
+                      nextAdpcm, assignedTrack, assignedChannel))
+            return fail(start, "invalid channel assignment");
+          if (commonPass) {
+            if (channel[assignedTrack] < 0) assignmentOrder[assignmentCount++] = assignedTrack;
+            channel[assignedTrack] = assignedChannel;
+          } else if (trackId == assignedTrack) {
+            track.adpcm = isAdpcm(assignedChannel);
+            track.midi = isMidi(assignedChannel);
+          }
+        } else if (type == 'T') {
           for (bool& active : selected) active = false;
           do {
             const int number = args.number();
@@ -1468,8 +2257,14 @@ struct Compiler {
             selected[number - 1] = true;
             args.separators();
           } while (!args.done());
-        } else if (commonPass && !common(args, type)) {
-          return fail(start, "invalid ZMS command");
+        } else if (commonPass) {
+          if (!common(args, type)) return fail(start, "invalid ZMS command");
+        } else if (type == 'B' || type == 'D' || type == 'U' || type == 'Z') {
+          const int value = args.number();
+          if (type == 'B') track.midiChannelBase = value == 1;
+          if (type == 'D') track.debugMarkers = value == kMissing ? !track.debugMarkers : value != 0;
+          if (type == 'U') track.relativeVolumeIsVelocity = value != kMissing && value != 0;
+          if (type == 'Z') track.whole = value == kMissing ? kWholeNoteTicks : value;
         }
       } else if (commonPass) {
         for (int i = 0; i < kTrackCount; ++i) hasMml[i] |= selected[i];
@@ -1495,10 +2290,6 @@ struct Compiler {
     return true;
   }
 
-  bool hasSupportedMml(int track) const {
-    return hasMml[track] && (inRange(channel[track], 0, 7) || isAdpcm(channel[track]));
-  }
-
   bool compile() {
     writer.bytes({0x10, 'Z', 'm', 'u', 'S', 'i', 'C', 0x20});
     if (!scan(-1)) return false;
@@ -1508,12 +2299,16 @@ struct Compiler {
     for (int i = 0; i < kTrackCount; ++i) {
       hasTrackData |= hasMml[i];
       hasAssignedMml |= hasMml[i] && channel[i] >= 0;
-      trackNumbers[i] = hasSupportedMml(i) ? count++ : 0xff;
+      trackNumbers[i] = 0xff;
+    }
+    for (unsigned index = 0; index < assignmentCount; ++index) {
+      const int track = assignmentOrder[index];
+      if (hasMml[track]) trackNumbers[track] = count++;
     }
     unassignedMml = hasTrackData && !hasAssignedMml;
     // 音色定義専用や未割り当ての ZMS は、トラック数0でも共通データを開ける。
     if (!count && !unassignedMml && !hasMidiSetup && (hasTrackData || (!hasVoices && !hasSetup)))
-      return fail(source.p, "no FM or ADPCM tracks");
+      return fail(source.p, "no ZMS tracks or setup commands");
     writer.put(0xff);
     if (writer.pos & 1) writer.put(0xff);
     writer.word(count);
@@ -1521,8 +2316,9 @@ struct Compiler {
     for (unsigned i = 0; i < count * 6; ++i) writer.put(0);
     if (writer.full) return fail(source.p, "ZMD2 output exceeds capacity");
     // (T...) が同じトラックを何度も選べるため、トラックごとに走査して連続領域へ出力。
-    for (int i = 0; i < kTrackCount; ++i) {
-      if (!hasSupportedMml(i)) continue;
+    for (unsigned index = 0; index < assignmentCount; ++index) {
+      const int i = assignmentOrder[index];
+      if (!hasMml[i]) continue;
       const size_t offset = writer.pos - (entry + 4);
       writer.patchWord(entry, offset >> 16);
       writer.patchWord(entry + 2, offset);
