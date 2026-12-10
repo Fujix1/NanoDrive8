@@ -531,9 +531,7 @@ struct Track {
     if (!in.consume('\'') || !count) return false;
     octave = savedOctave;
     in.spaces();
-    if (inTuplet) {
-      step = nextTupletStep();
-    } else {
+    if (!inTuplet) {
       const bool hasStepPrefix = in.consume('*');
       const int absolute = in.number();
       if (hasStepPrefix && absolute == kMissing) return false;
@@ -542,6 +540,11 @@ struct Track {
     if (in.consume(',')) chordDelay = in.number();
     if (!inRange(step, 1, 65534) || !inRange(chordDelay, 0, 255) ||
         static_cast<int>(count - 1) * chordDelay >= step) return false;
+    if (inTuplet) {
+      step = nextTupletStep();
+      // 原版は連符の音長を割り振った後、和音のディレイを検証する。
+      if (out->data && chordDelay >= step) return false;
+    }
     applyNoteVelocity(modifiers);
     out->put(0xe2);
     out->word(step);
