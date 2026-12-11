@@ -5,10 +5,9 @@
 
 ## Nano Drive 8 とは何？ / What is Nano Drive 8?
 
-Nano Drive 8 は、USB 電源だけで動くコンパクトな FM 音源 + ADPCM 音源再生キットです。MDX, VGM, VGZ フォーマットに対応しています。また、PC や Mac などから USB Serial で制御したり、MIDI キーボードで演奏することができます。
+Nano Drive 8 は、USB 電源だけで動くコンパクトな FM 音源 + ADPCM 音源再生キットです。MDX, VGM, VGZ, ZMS (v2), ZMD (v2), MID フォーマットに対応しています。また、PC や Mac などから USB Serial で制御したり、MIDI キーボードで演奏することができます。
 
-NanoDrive 8 is an MDX/VGM music player powered by an ESP32-S3 microcontroller. You can play files directly from an SD card, send music data from a PC, Mac, or Linux computer using
-various tools, and connect MIDI devices. It’s designed to play music from systems such as those equipped with the YM2151 FM sound chip and OKI MSM6258 ADPCM chip, as well as arcade machines.
+NanoDrive 8 is an MDX/VGM music player powered by an ESP32-S3 microcontroller. You can play files directly from an SD card, send music data from a PC, Mac, or Linux computer using various tools, and connect MIDI devices. It’s designed to play music from systems such as those equipped with the YM2151 FM sound chip and OKI MSM6258 ADPCM chip, as well as arcade machines.
 
 ### ハードウェア構成 / Hardware
 
@@ -22,6 +21,9 @@ various tools, and connect MIDI devices. It’s designed to play music from syst
 - VGZ: 解凍した VGM ファイルが 6MB まで / Original decompressed vgm is up to 6 MB
 - MDX: 256KB
 - PDX: 1.2MB (これより大きいものは missing と表示されます)
+- ZMS v2: 256KB
+- ZMD v2: 256KB
+- ZPD: 1.2MB
 
 ### 設定オプション
 
@@ -43,6 +45,7 @@ various tools, and connect MIDI devices. It’s designed to play music from syst
 | キーオン色 | ビジュアル表示のキーボードのキーオン色を指定します |
 | キー割り当て | キーの割当を変更します<br>セット1: 表示切り替え、ブラウザ、メニュー<br>セット2: 次ディレクトリ、ブラウザ、メニュー |
 | 画面方向 * | ビジュアル表示の向きを左向き右向きから選びます。要再起動 |
+
 
 ### フォルダごとの音量
 
@@ -115,7 +118,7 @@ Outside X68000 CZ-600CE コントロール回路図より導出
 -  10kHz: −21.27dB
 -  15.625kHz: −31.94dB
 
-## フォルダ別音量設定(v1.0.9以降)
+## フォルダ別音量設定(ファームウェア v1.0.9以降)
 
 ``setting.json`` ファイルを各ディレクトリに配置すると同じ階層の曲一律で音量調整できます。書式は、
 
@@ -124,7 +127,13 @@ Outside X68000 CZ-600CE コントロール回路図より導出
 ```
 
 ``nn`` は -20 から 6 で増減するdB値です。
+再生中に FUNK キーを押しながら、SUB、または OK キーにより直接音量を調整できます。調整値は ``setting.json``に保存されます。
 
+
+## Z-MUSIC のサポート(ファームウェア v1.1.0以降）
+
+ファームウェアv1.1より、Z-MUSIC Version 2 の .ZMS, .ZMD, .PDZ の再生をサポートしました。
+設定画面でモードを"MIDIモード"にすると NanoDrive 8はUSBホスト（親機）として動作します。USB OTG 分岐ケーブルを使用し外部 MIDI 音源を接続すると、MIDI対応Z-MUSICファイル、スタンダードMIDIの.midファイルの再生が有効になります。
 
 
 ## FAQ
