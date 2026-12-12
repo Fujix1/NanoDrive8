@@ -1,20 +1,19 @@
 #include "otg.h"
 
-#include "qtma.h"
-#include "smf.h"
-
 #include <errno.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
 #include <usb/usb_helpers.h>
 #include <usb/usb_host.h>
+
+#include "qtma.h"
+#include "smf.h"
 
 extern const char* otg_mount_sd(void);
 extern void otg_decode_title(const uint8_t* text, size_t length, char* dest, size_t capacity);
@@ -173,7 +172,8 @@ static esp_err_t openMidi(MidiFile* file) {
 
 static void playMidi(Midi* self) {
   if (!self->outputReady || self->file.data == NULL || self->fileError != ESP_OK ||
-      self->status.playback == OTG_PLAYBACK_PLAYING) return;
+      self->status.playback == OTG_PLAYBACK_PLAYING)
+    return;
   if (self->status.playback == OTG_PLAYBACK_DONE || self->status.playback == OTG_PLAYBACK_ERROR) {
     requestSilence(self, false);
     rewindMidi(self);
@@ -231,7 +231,7 @@ typedef struct {
 } MidiOutput;
 
 static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* connected,
-                                  MidiOutput* output) {
+                                   MidiOutput* output) {
   const usb_config_desc_t* config = NULL;
   const esp_err_t error = usb_host_get_active_config_descriptor(device, &config);
   if (error != ESP_OK) return error;
@@ -252,8 +252,8 @@ static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* con
     hasMidiInterface = true;
     for (int i = 0; i < interface->bNumEndpoints; ++i) {
       int endpointOffset = offset;
-      const usb_ep_desc_t* endpoint =
-          usb_parse_endpoint_descriptor_by_index(interface, i, config->wTotalLength, &endpointOffset);
+      const usb_ep_desc_t* endpoint = usb_parse_endpoint_descriptor_by_index(
+          interface, i, config->wTotalLength, &endpointOffset);
       if (endpoint == NULL) break;
       const uint8_t type = USB_EP_DESC_GET_XFERTYPE(endpoint);
       const uint16_t packetSize = USB_EP_DESC_GET_MPS(endpoint);
@@ -288,8 +288,7 @@ static void onTransferComplete(usb_transfer_t* completed) {
 }
 
 static esp_err_t initTransfer(Midi* self, usb_device_handle_t device, const MidiOutput* port) {
-  const uint16_t streamSize =
-      port->packetSize * (port->bulk ? MIDI_BULK_PACKETS_PER_TRANSFER : 1);
+  const uint16_t streamSize = port->packetSize * (port->bulk ? MIDI_BULK_PACKETS_PER_TRANSFER : 1);
   const esp_err_t result = usb_host_transfer_alloc(streamSize, 0, &self->transfer);
   if (result != ESP_OK) return result;
 
@@ -328,7 +327,8 @@ static void appendPacket(Midi* self, int* bytes, uint8_t cin, uint8_t a, uint8_t
 
 static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
   int bytes = 0;
-  while (self->next == SMF_EVENT && self->event.timeUs <= elapsed && bytes + 4 <= self->packetSize) {
+  while (self->next == SMF_EVENT && self->event.timeUs <= elapsed &&
+         bytes + 4 <= self->packetSize) {
     const smf_event_t* event = &self->event;
     appendPacket(self, &bytes, event->cin, event->bytes[0], event->bytes[1], event->bytes[2]);
     if (event->cin == 0x04) self->sysexOpen = true;
@@ -369,7 +369,8 @@ static bool serviceMidi(Midi* self, int64_t now) {
   if (self->submitted) {
     self->submitted = false;
     if (self->transfer->status != USB_TRANSFER_STATUS_COMPLETED ||
-        self->transfer->actual_num_bytes != self->transfer->num_bytes) return false;
+        self->transfer->actual_num_bytes != self->transfer->num_bytes)
+      return false;
   }
 
   if (self->finishSysex && self->sysexOpen && self->next == SMF_EVENT) {
@@ -472,7 +473,8 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
   while (!events->detached) {
     lock = lockMidi();
     const bool ok = serviceMidi(self, esp_timer_get_time());
-    const bool active = self->streamActive || self->pending || self->silenceChannel < MIDI_CHANNELS ||
+    const bool active = self->streamActive || self->pending ||
+                        self->silenceChannel < MIDI_CHANNELS ||
                         self->status.playback == OTG_PLAYBACK_PLAYING;
     if (!ok) {
       setOutputReady(self, false);
@@ -638,8 +640,8 @@ static esp_err_t readMidiFile(const char* path, MidiFile* source) {
   return result;
 }
 
-static esp_err_t loadMidiFile(const char* path, bool fromSd, bool play,
-                              uint32_t number, uint32_t count) {
+static esp_err_t loadMidiFile(const char* path, bool fromSd, bool play, uint32_t number,
+                              uint32_t count) {
   if (path == NULL || *path == '\0' || (fromSd && (path[0] != '/' || path[1] == '\0'))) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -744,7 +746,7 @@ bool otg_begin_midi_stream(uint32_t connection) {
   bool ready = midi.outputReady && connection == otg_midi_connection() && midi.file.data == NULL;
   if (ready && midi.streamPackets == NULL) {
     midi.streamPackets = heap_caps_malloc(MIDI_STREAM_PACKETS * sizeof(*midi.streamPackets),
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ready = midi.streamPackets != NULL;
   }
   if (ready) {
@@ -842,14 +844,16 @@ static void streamMidiByte(Midi* self, uint8_t byte) {
   if (!stream->status) return;
 
   const uint8_t type = stream->status >> 4;
-  const bool oneDataByte = type == 0x0c || type == 0x0d ||
-                           stream->status == 0xf1 || stream->status == 0xf3;
+  const bool oneDataByte =
+      type == 0x0c || type == 0x0d || stream->status == 0xf1 || stream->status == 0xf3;
   const unsigned count = oneDataByte ? 2 : 3;
   stream->bytes[stream->count++] = byte;
   if (stream->count == count) {
     queueMidiPacket(self, type == 0x0f ? count : type, stream->bytes, count);
-    if (type == 0x0f) *stream = (MidiByteStream){0};
-    else stream->count = 1;  // Running status keeps bytes[0].
+    if (type == 0x0f)
+      *stream = (MidiByteStream){0};
+    else
+      stream->count = 1;  // Running status keeps bytes[0].
   }
 }
 
@@ -863,6 +867,8 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
       return false;
     }
     const size_t before = size;
+    // Setup dumps can fill the queue while the USB-DIN interface drains a bulk transfer.
+    const int64_t timeoutUs = midi.streamTick ? 50000 : 1200000;
     const bool queueWasEmpty = midi.streamHead == midi.streamTail;
     while (size && ((midi.streamTail - midi.streamWrite - 1) & MIDI_STREAM_MASK) >= 2) {
       streamMidiByte(&midi, *data++);
@@ -876,7 +882,7 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
     if (!size) return true;
     const int64_t now = esp_timer_get_time();
     if (before != size) lastProgress = now;
-    if (now - lastProgress >= 50000) return false;
+    if (now - lastProgress >= timeoutUs) return false;
     vTaskDelay(1);
   }
   return true;
@@ -885,9 +891,8 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
 bool otg_midi_stream_pending(void) {
   SemaphoreHandle_t lock = lockMidi();
   if (lock == NULL) return false;
-  const bool pending = midi.streamActive &&
-      (midi.submitted || midi.streamHead != midi.streamTail ||
-       midi.silenceChannel < MIDI_CHANNELS);
+  const bool pending = midi.streamActive && (midi.submitted || midi.streamHead != midi.streamTail ||
+                                             midi.silenceChannel < MIDI_CHANNELS);
   xSemaphoreGive(lock);
   return pending;
 }

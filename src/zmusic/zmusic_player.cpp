@@ -26,6 +26,7 @@ uint32_t midiConnection;
 bool watchMidiConnection;
 bool midiStreaming;
 bool midiSetupPending;
+uint64_t midiSetupReadyUs;
 bool midiEnding;
 bool midiWriteFailed;
 struct ZpdCache {
@@ -302,7 +303,7 @@ struct SampleImport {
   bool cacheReady;
   bool hasData;
   String listLabel;
-  bool listMissing = false;
+  const char* listError = nullptr;
 
   SampleImport(String& label, const uint8_t* block, bool ready)
       : label(label), block(block), cacheReady(ready), hasData(ready) {
@@ -328,7 +329,7 @@ struct SampleImport {
           complete &= loaded;
           if (!depth) {
             if (listLabel.isEmpty()) listLabel = name;
-            listMissing |= !loaded;
+            if (!loaded && !listError) listError = " (PCM error)";
           }
         }
         continue;
@@ -361,25 +362,37 @@ struct SampleImport {
     File file = SD.open(path);
     const size_t size = file && !file.isDirectory() ? file.size() : 0;
     if (!size || size > MAX_ZMD_SIZE) {
+      listError = !file ? " (missing)" : " (invalid list)";
       Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
       return false;
     }
     using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
     Buffer source(static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
                   heap_caps_free);
-    Buffer compiled(static_cast<uint8_t*>(heap_caps_malloc(MAX_ZMD_SIZE,
-                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
-                    heap_caps_free);
-    if (!source || !compiled || file.read(source.get(), size) != size) {
+    if (!source || file.read(source.get(), size) != size) {
+      listError = source ? " (read error)" : " (no memory)";
       Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
       return false;
     }
     file.close();
     unsigned line;
     const char* error;
-    const size_t compiledSize = compileZms(source.get(), size, compiled.get(), MAX_ZMD_SIZE,
-                                           line, error, nullptr);
+    // リストの処理中は加工用PCMと同時に保持するため、必要な分だけ確保する。
+    const size_t capacity = compileZms(source.get(), size, nullptr, MAX_ZMD_SIZE, line, error);
+    Buffer compiled(nullptr, heap_caps_free);
+    if (capacity) {
+      compiled.reset(static_cast<uint8_t*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+      if (!compiled) {
+        listError = " (no memory)";
+        Serial.printf("Z-MUSIC ADPCM_LIST: cannot allocate %u bytes for %s\n",
+                      static_cast<unsigned>(capacity), path.c_str());
+        return false;
+      }
+    }
+    const size_t compiledSize = capacity
+        ? compileZms(source.get(), size, compiled.get(), capacity, line, error) : 0;
     if (!compiledSize) {
+      listError = " (invalid list)";
       Serial.printf("Z-MUSIC ADPCM_LIST: %s:%u: %s\n", path.c_str(), line, error);
       return false;
     }
@@ -422,6 +435,43 @@ bool decodeAdpcmSamples() {
   return true;
 }
 
+std::atomic<uint32_t> midiDelayUs{20000};
+enum class LocalKind : uint8_t { Opm, Note, Pcm, Volume };
+struct LocalEvent {
+  uint32_t tickUs;
+  LocalKind kind;
+  uint8_t channel;
+  int16_t value;
+  uint8_t mode, volume, pan;
+};
+constexpr unsigned kLocalCapacity = 2048;
+LocalEvent* localEvents;
+unsigned localRead, localWrite;
+uint32_t localTickUs;
+bool delayLocal;
+
+void resetLocalOutput() {
+  delayLocal = false;
+  localRead = localWrite = 0;
+}
+
+void drainLocalOutput(uint32_t now, bool flush = false);
+
+bool deferLocal(LocalKind kind, uint8_t channel, int value,
+                uint8_t mode = 0, uint8_t volume = 0, uint8_t pan = 0) {
+  if (!delayLocal) return false;
+  if (localWrite - localRead == kLocalCapacity) {
+    // 過密な曲でもキーオフを捨てず、以降は即時出力に戻す。
+    delayLocal = false;
+    drainLocalOutput(0, true);
+    Serial.println("Z-MUSIC: local output queue full, MIDI compensation disabled.");
+    return false;
+  }
+  localEvents[localWrite++ % kLocalCapacity] = {
+      localTickUs, kind, channel, static_cast<int16_t>(value), mode, volume, pan};
+  return true;
+}
+
 bool outputPcm(uint8_t channel, int sampleId, uint8_t mode, uint8_t volume, uint8_t pan) {
   auto& state = okim6258.state;
   const bool play = sampleId >= 0;
@@ -438,6 +488,9 @@ bool outputPcm(uint8_t channel, int sampleId, uint8_t mode, uint8_t volume, uint
       // 共通ミキサーは展開済みADPCMの開始位置をソースバイト単位で受け取る。
       sample.offset = decoded / 4u;
     }
+  }
+  if (deferLocal(LocalKind::Pcm, channel, sampleId, mode, volume, pan)) {
+    return play;
   }
   static const tPan pans[] = {PAN_MUTE, PAN_LEFT, PAN_RIGHT, PAN_CENTER};
   const tPan panValue = play ? pans[pan] : PAN_MUTE;
@@ -470,6 +523,7 @@ bool outputPcm(uint8_t channel, int sampleId, uint8_t mode, uint8_t volume, uint
 }
 
 void setPcmVolume(uint8_t channel, uint8_t volume) {
+  if (deferLocal(LocalKind::Volume, channel, volume)) return;
   auto& state = okim6258.state;
   portENTER_CRITICAL(&okim6258Mux);
   // ミュート中のサンプルは音量だけを変更しても鳴らさない。
@@ -484,6 +538,11 @@ void setPcmVolume(uint8_t channel, uint8_t volume) {
 }
 
 bool isPcmPlaying(uint8_t channel) {
+  // 効果音の上書き禁止判定には、送出待ちの直近の開始・停止も反映する。
+  for (unsigned i = localWrite; i != localRead; --i) {
+    const LocalEvent& event = localEvents[(i - 1) % kLocalCapacity];
+    if (event.kind == LocalKind::Pcm && event.channel == channel) return event.value >= 0;
+  }
   portENTER_CRITICAL(&okim6258Mux);
   const bool playing = okim6258.state.currentBlockId[channel] >= 0;
   portEXIT_CRITICAL(&okim6258Mux);
@@ -491,6 +550,7 @@ bool isPcmPlaying(uint8_t channel) {
 }
 
 void writeOpm(uint8_t reg, uint8_t value) {
+  if (deferLocal(LocalKind::Opm, reg, value)) return;
   FM.setRegisterOPM(reg, value, 0);
 
   const bool keyOn = reg == 0x08 && (value & 0x78);
@@ -509,11 +569,56 @@ void writeOpm(uint8_t reg, uint8_t value) {
 }
 
 void showNote(uint8_t channel, int note) {
+  if (deferLocal(LocalKind::Note, channel, note)) return;
   KeyBoard.set(YM2151, channel, note < 12 ? NoteInfo{0, 0} : NoteInfo{note / 12 - 1, note % 12});
+}
+
+void drainLocalOutput(uint32_t now, bool flush) {
+  // 待機中のイベントにも現在の設定を適用し、送出順を保つ。
+  const uint32_t delayUs = midiDelayUs.load(std::memory_order_relaxed);
+  const bool resume = delayLocal;
+  delayLocal = false;
+  while (localRead != localWrite) {
+    const LocalEvent& event = localEvents[localRead % kLocalCapacity];
+    if (!flush && now - event.tickUs < delayUs) break;
+    ++localRead;
+    switch (event.kind) {
+      case LocalKind::Opm: writeOpm(event.channel, event.value); break;
+      case LocalKind::Note: showNote(event.channel, event.value); break;
+      case LocalKind::Volume: setPcmVolume(event.channel, event.value); break;
+      case LocalKind::Pcm:
+        outputPcm(event.channel, event.value, event.mode, event.volume, event.pan);
+        break;
+    }
+  }
+  delayLocal = resume;
 }
 
 void writeMidi(const uint8_t* data, size_t size) {
   if (!midiWriteFailed && !otg_send_midi_bytes(data, size)) midiWriteFailed = true;
+}
+
+void writeMidiSetup(const uint8_t* data, size_t size) {
+  if (midiWriteFailed) return;
+  const uint64_t now = micros64();
+  writeMidi(data, size);
+  if (midiWriteFailed) return;
+  // USB 転送完了後も USB-DIN 変換器内に残る初期化データを考慮する。
+  midiSetupReadyUs = std::max(now, midiSetupReadyUs) + size * 320ULL;
+  static constexpr uint8_t gsReset[] = {0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7};
+  if (size == 11 && data[0] == 0xf0 && data[1] == 0x41 &&
+      std::memcmp(data + 3, gsReset, sizeof(gsReset)) == 0) {
+    // リセット中に続く音色・エフェクト設定を送らない。
+    const uint64_t deadline = micros64() + 1000000;
+    while (otg_midi_stream_pending() || micros64() < midiSetupReadyUs) {
+      if (micros64() >= deadline || otg_midi_connection() != midiConnection) {
+        midiWriteFailed = true;
+        return;
+      }
+      vTaskDelay(1);
+    }
+    delay(100);
+  }
 }
 
 void sendMidiDump(const uint8_t* filename, size_t length) {
@@ -530,7 +635,7 @@ void sendMidiDump(const uint8_t* filename, size_t length) {
   while (!midiWriteFailed) {
     const size_t size = file.read(buffer, sizeof(buffer));
     if (!size) break;
-    writeMidi(buffer, size);
+    writeMidiSetup(buffer, size);
   }
 }
 
@@ -541,6 +646,14 @@ void resetMidiPlayback() {
 }
 
 void stopZMusic() {
+  if (delayLocal) {
+    resetLocalOutput();
+    for (uint8_t ch = 0; ch < 8; ++ch) {
+      writeOpm(8, ch);
+      showNote(ch, -1);
+      if (okim6258.state.zmusicPcmActive) outputPcm(ch, -1, 0, 0, 0);
+    }
+  }
   resetMidiPlayback();
   zmusic_stop();
   ND::canPlay = false;
@@ -571,6 +684,7 @@ void finishSong() {
 }  // namespace
 
 ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
+  resetLocalOutput();
   firstTick = nextTick = 0;
   // The file loader has already reset USB output before replacing the song data.
   watchMidiConnection = midiStreaming = midiSetupPending = midiEnding = midiWriteFailed = false;
@@ -583,12 +697,21 @@ ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
   return result;
 }
 
+void setZMusicMidiDelayMs(uint32_t delayMs) {
+  midiDelayUs.store(delayMs * 1000u, std::memory_order_relaxed);
+}
+
 bool prepareZMusicMidi(const String& folder) {
   if (ND::currentMode != MODE_MIDI || !zmusic_has_midi_output()) return false;
   watchMidiConnection = true;
   midiConnection = otg_midi_connection();
   midiStreaming = otg_begin_midi_stream(midiConnection);
   if (!midiStreaming) return false;
+  if (!localEvents) {
+    localEvents = static_cast<LocalEvent*>(heap_caps_malloc(
+        sizeof(LocalEvent) * kLocalCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  delayLocal = localEvents != nullptr;
   midiFolder = folder;
   midiSetupPending = true;
   zmusic_enable_midi(writeMidi);
@@ -627,7 +750,7 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
   samples.read(nullptr, 0, folder);
   if (!reference && !samples.listLabel.isEmpty()) {
     label = samples.listLabel;
-    if (samples.listMissing) label += " (missing)";
+    if (samples.listError) label += samples.listError;
   }
   if (!samples.hasData) return label;
   if (!decodeAdpcmSamples()) {
@@ -670,18 +793,25 @@ void processZMusic() {
 
   if (midiSetupPending) {
     midiSetupPending = false;
+    midiSetupReadyUs = 0;
+    zmusic_enable_midi(writeMidiSetup);
     zmusic_send_midi_setup(sendMidiDump);
+    zmusic_enable_midi(writeMidi);
     return;
   }
+  if (localRead != localWrite) drainLocalOutput(micros64());
   if (midiStreaming && (nextTick == 0 || midiEnding) && otg_midi_stream_pending()) return;
   if (midiEnding) {
+    if (localRead != localWrite) return;
     finishSong();
     return;
   }
 
   const uint64_t now = micros64();
+  if (midiStreaming && nextTick == 0 && now < midiSetupReadyUs) return;
   if (nextTick == 0) firstTick = nextTick = now;
   if (now < nextTick) return;
+  localTickUs = now;
 
   Leds.tickBeat(zmusic_whole_note_ticks(), zmusic_interval_us());
   if (midiStreaming) otg_set_midi_tick(true);

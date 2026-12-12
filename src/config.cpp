@@ -12,6 +12,7 @@
 #include "input.h"
 #include "nd.h"
 #include "okim6258.h"
+#include "zmusic.h"
 
 Preferences preferences;
 static constexpr const char* kNodePathKey = "node_path";
@@ -68,6 +69,8 @@ static const char* configSlug(tConfig item) {
       return "control";
     case CFG_VWROTATE:
       return "vwrotate";
+    case CFG_MIDI_DELAY:
+      return "mididelay";
     case CFG_MODE:
       return "mode";
     default:
@@ -216,6 +219,14 @@ void NDConfig::init() {
                    {"Left", "Right"},
                    {VW_ROTATE_OFF, VW_ROTATE_ON}});
 
+  items.push_back({"mididelay",
+                   3,  // 20ms
+                   "MIDI遅延補正",
+                   "MIDI Delay",
+                   {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
+                   {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
+                   {5, 10, 15, 20, 25, 30, 35}});
+
   items.push_back({"mode",
                    0,
                    "動作モード",
@@ -228,6 +239,7 @@ void NDConfig::init() {
 }
 
 void NDConfig::applyCfg() {
+  setZMusicMidiDelayMs(get(CFG_MIDI_DELAY));
   nju72342.setFadeoutDuration(get(CFG_FADEOUT));
   const tNJU7234X_GAIN inputGain = amplifyToInputGain(get(CFG_AMPLIFY));
   nju72342.setInputGain(3, inputGain);

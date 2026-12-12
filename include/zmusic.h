@@ -84,6 +84,7 @@ bool zmusic_command_error(size_t* offset, uint8_t* command);
 class String;
 ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size);
 String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd);
+void setZMusicMidiDelayMs(uint32_t delayMs);
 bool prepareZMusicMidi(const String& folder);
 void monitorZMusicMidi();
 void warmupZMusicPcm();
@@ -95,6 +96,7 @@ uint16_t zmusicTempoBpm();
 // ZMS v2 をメモリ上の ZMD2 に変換する。入出力領域は重ねない。
 // 成功時は出力バイト数、失敗時は 0 とエラーの行番号・理由を返す。
 // 未割り当ての MML は、トラック数0の ZMD2 として共通データを出力する。
+// dest == nullptr で出力サイズを見積もる。capacity は出力上限。
 size_t compileZms(const uint8_t* source, size_t length, uint8_t* dest, size_t capacity,
                   unsigned& errorLine, const char*& error, bool* unassignedMml = nullptr);
 #endif

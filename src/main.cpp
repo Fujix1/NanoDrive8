@@ -1,6 +1,6 @@
 /**
  * Nano Drive Firmware
- * 2024 - 2026 (C) Fujix
+ * 2024 - 2027 (C) Fujix
  * e2j.net
  *
  * This software uses the following libraries:

@@ -1325,13 +1325,12 @@ static constexpr int kPlayerFooterChip3Y = kPlayerFooterY + 38;
 static const char* shownMidiConnection = "";
 
 static const char* midiConnectionLabel(const otg_status_t& status) {
-  const bool ja = ndConfig.get(CFG_LANG) == LANG_JA;
   if (status.state == OTG_STATE_ERROR || status.error != ESP_OK)
-    return ja ? "USB接続エラー" : "USB Error";
+    return "USB Error";
   if (status.outputReady) return "MIDI Connceted";
   if (status.state == OTG_STATE_CONNECTED &&
       (status.device == OTG_DEVICE_MIDI_NO_OUT || status.device == OTG_DEVICE_MIDI_IN))
-    return ja ? "MIDI出力なし" : "MIDI Output Unavailable";
+    return "MIDI Output Unavailable";
   return "No MIDI";
 }
 
@@ -1342,7 +1341,7 @@ static void drawPlayerMidiFooter(const char* label) {
   static constexpr int height = 14;
   frameBuffer.fillRect(x, y, width, height, C_DARK);
   disp.render.setDrawer(frameBuffer);
-  disp.render.loadFont(fontMain, sizeof(fontMain));
+  disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
   disp.render.setFontSize(13);
   disp.render.setFontColor(C_YELLOW, C_DARK);
   disp.render.setAlignment(Align::TopLeft);
@@ -1398,7 +1397,7 @@ static void drawModeBackground() {
 void PlayerWindow::drawBG() {  // 背景描画
   drawModeBackground();
   const bool useMdxIcons = ND::fileFormat == FileFormat::MDX || ND::fileFormat == FileFormat::ZMD2 ||
-                           ND::fileFormat == FileFormat::ZMS2;
+                           ND::fileFormat == FileFormat::ZMS2 || ND::fileFormat == FileFormat::SMF;
   if (ND::currentMode != MODE_SERIAL && useMdxIcons) {
     frameBuffer.pushImage(7, kPlayerDetailsY, ICONS_WIDTH, ICONS_HEIGHT, icons_mdx);
   } else {

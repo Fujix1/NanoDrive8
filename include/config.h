@@ -79,6 +79,7 @@ typedef enum {
   CFG_PAUSE,       // 再生時一時停止
   CFG_CONTROL,     // 操作セット
   CFG_VWROTATE,    // ビジュアル表示回転
+  CFG_MIDI_DELAY,  // MIDI遅延補正
   CFG_MODE,        // 動作モード
   CFG_UNKNOWN,
 } tConfig;

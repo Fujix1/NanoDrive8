@@ -1561,7 +1561,7 @@ struct Compiler {
   }
 
   void rolandPacket(Output& out, unsigned device, unsigned model, unsigned address,
-                    const uint8_t* data, size_t size, bool sc55Drum = false) {
+                    const uint8_t* data, size_t size) {
     const unsigned high = address >> 16;
     const unsigned middle = (address >> 8) & 255;
     const unsigned low = address & 255;
@@ -1572,7 +1572,7 @@ struct Compiler {
       out.put(data[i]);
     }
     const unsigned tail = 128 - (checksum & 127);
-    out.bytes({sc55Drum ? tail : tail & 127, 0xf7});
+    out.bytes({tail & 127, 0xf7});
   }
 
   unsigned midiChannel(unsigned channel) { return inRange(channel, 1, 16) ? channel - 1 : 16; }
@@ -1604,7 +1604,7 @@ struct Compiler {
     if (command == Sc55Drum) {
       const unsigned start = 0x410100 + (first << 12) + second;
       for (size_t i = 0; i < size; ++i)
-        rolandPacket(out, sc55Device, 0x42, start + i * 0x100, data + i, 1, true);
+        rolandPacket(out, sc55Device, 0x42, start + i * 0x100, data + i, 1);
       return true;
     }
     static constexpr struct { unsigned end, skip; } ranges[] = {
@@ -2350,7 +2350,7 @@ size_t compileZms(const uint8_t* source, size_t length, uint8_t* dest, size_t ca
   if (unassignedMml) *unassignedMml = false;
   errorLine = 1;
   error = "empty ZMS source";
-  if (!source || !length || !dest) return 0;
+  if (!source || !length) return 0;
   Compiler compiler({source, source + length}, dest, capacity);
   if (compiler.compile()) {
     if (unassignedMml) *unassignedMml = compiler.unassignedMml;

@@ -1485,11 +1485,11 @@ bool NDFile::openFile(String path) {
       const String filename(currentNode->name);
       const String title = status.title[0] ? String(status.title) : filename;
       const String folder = fileTree.getFullPath(currentNode->parent);
-      const char* detail = status.quickTime ? "QuickTime" : "";
+      const char* detail = status.quickTime ? "QuickTime MIDI" : "";
       const bool failed = result != ESP_OK;
       playerWindow.updateDisp({title, title, filename, filename, folder, folder,
-                               failed ? "MIDI Load Error" : "",
-                               failed ? "MIDI 読み込みエラー" : "", detail, "--", "--",
+                               failed ? "MIDI Load Error" : detail,
+                               failed ? "MIDI 読み込みエラー" : detail, "", "--", "--",
                                FORMAT_LABEL[(int)FileFormat::SMF], 0, number, count, false});
       if (!failed && outputReadyAtSelection && status.outputReady) {
         ND::isPaused = ndConfig.get(CFG_PAUSE) != HOLD_NONE;
@@ -1561,7 +1561,12 @@ bool NDFile::openFile(String path) {
           if (i) midiDevices += " / ";
           midiDevices += name;
         }
-        if (!midiDevices.isEmpty()) statusEn = statusJa = midiDevices.c_str();
+        if (!midiDevices.isEmpty()) {
+          statusEn = statusJa = midiDevices.c_str();
+        } else if (zmusic_has_midi_output()) {
+          statusEn = "Generic MIDI data";
+          statusJa = "汎用MIDIデータ";
+        }
       }
       const String title = zmdDisplayTitle(currentNode->name);
       const String filename(currentNode->name);
