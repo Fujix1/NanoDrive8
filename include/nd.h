@@ -4,7 +4,7 @@
 #ifndef ND_H
 #define ND_H
 
-#define ND_FIRMWARE_VERSION "1.1.0b3"
+#define ND_FIRMWARE_VERSION "1.1.0b4"
 
 #include <Arduino.h>
 

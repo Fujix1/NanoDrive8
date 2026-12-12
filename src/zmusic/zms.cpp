@@ -371,13 +371,15 @@ struct Track {
       lastGate = 0;
       return !out->full;
     }
-    const int on = wait ? 0 : modifiers.gate ? modifiers.gate : defaultGate(ticks);
-    wideGate = ticks > 254 || on > 254;
+    // 原版は連符の音長を割り振る前に、絶対音長1の音符をタイにする。
+    const bool tied = !rest && (inTuplet ? length : ticks) == 1;
+    const int on = wait ? 0 : tied ? 0xff : modifiers.gate ? modifiers.gate : defaultGate(ticks);
+    wideGate = ticks > 254 || (!tied && on > 254);
     if (wideGate) {
       out->bytes({0xfe, static_cast<unsigned>(code)});
       out->word(ticks);
       lastGate = out->pos;
-      out->word(on);
+      out->word(tied ? 0xffff : on);
     } else {
       out->bytes({static_cast<unsigned>(code), static_cast<unsigned>(ticks)});
       lastGate = out->pos;
@@ -478,8 +480,9 @@ struct Track {
     out->word(step);
     lastGate = out->pos;
     wideGate = true;
-    const int gateTicks = inTuplet ? (originalStep == 1 ? 0xffff : defaultGate(slideTicks))
-                                   : modifiers.gate ? modifiers.gate : gate(in, step);
+    const int gateTicks = originalStep == 1 ? 0xffff :
+                          inTuplet ? defaultGate(slideTicks) :
+                          modifiers.gate ? modifiers.gate : gate(in, step);
     if (gateTicks < 0) return false;
     out->word(gateTicks);
     out->word(portamentoDelay);
@@ -533,6 +536,7 @@ struct Track {
     }
     if (!inRange(step, 1, 65534) || !inRange(chordDelay, 0, 255) ||
         static_cast<int>(count - 1) * chordDelay >= step) return false;
+    const bool tied = step == 1;
     if (inTuplet) {
       step = nextTupletStep();
       // 原版は連符の音長を割り振った後、和音のディレイを検証する。
@@ -543,7 +547,7 @@ struct Track {
     out->word(step);
     lastGate = out->pos;
     wideGate = true;
-    const int gateTicks = modifiers.gate ? modifiers.gate : gate(in, step);
+    const int gateTicks = tied ? 0xffff : modifiers.gate ? modifiers.gate : gate(in, step);
     if (gateTicks < 0) return false;
     out->word(gateTicks);
     out->put(chordDelay);
