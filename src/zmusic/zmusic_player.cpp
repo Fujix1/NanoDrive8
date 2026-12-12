@@ -292,6 +292,8 @@ struct SampleImport {
   bool definedByBlock[ZMUSIC_ZPD_SAMPLES] = {};
   bool cacheReady;
   bool hasData;
+  String listLabel;
+  bool listMissing = false;
 
   SampleImport(String& label, const uint8_t* block, bool ready)
       : label(label), block(block), cacheReady(ready), hasData(ready) {
@@ -301,15 +303,25 @@ struct SampleImport {
     }
   }
 
-  void read(const uint8_t* data, size_t size, const String& folder, unsigned depth = 0,
+  bool read(const uint8_t* data, size_t size, const String& folder, unsigned depth = 0,
             bool beforeBlock = false) {
+    bool complete = true;
     size_t cursor = 0;
     ZMusicSampleDefinition definition;
     const uint8_t* list;
     while (zmusic_next_pcm_record(data, size, &cursor, &definition, &list)) {
       const bool overwrittenByBlock = data ? beforeBlock : block && definition.record < block;
       if (list) {
-        if (*list) readList(folder, list, depth, overwrittenByBlock);
+        if (*list) {
+          String name = pcmFilename(list, std::strlen(reinterpret_cast<const char*>(list)));
+          if (name.lastIndexOf('.') <= name.lastIndexOf('/')) name += ".CNF";
+          const bool loaded = readList(folder, name, depth, overwrittenByBlock);
+          complete &= loaded;
+          if (!depth) {
+            if (listLabel.isEmpty()) listLabel = name;
+            listMissing |= !loaded;
+          }
+        }
         continue;
       }
       // 共通コマンドで後から読み込んだ ZPD に同じキーがあれば、そちらを使う。
@@ -324,24 +336,24 @@ struct SampleImport {
       const bool loaded = cacheReady && applySampleDefinition(definition, folder, name);
       if (!loaded) Serial.printf("Z-MUSIC PCM: cannot define key %u from %s\n", definition.key,
                                  name.c_str());
-      if (label.isEmpty()) label = loaded ? name : name + " (missing)";
+      if (!depth && label.isEmpty()) label = loaded ? name : name + " (missing)";
       hasData |= loaded;
+      complete &= loaded;
     }
+    return complete;
   }
 
-  void readList(const String& folder, const uint8_t* list, unsigned depth, bool beforeBlock) {
-    String name = pcmFilename(list, std::strlen(reinterpret_cast<const char*>(list)));
-    if (name.lastIndexOf('.') <= name.lastIndexOf('/')) name += ".CNF";
+  bool readList(const String& folder, const String& name, unsigned depth, bool beforeBlock) {
     const String path = pcmPath(folder, name);
     if (depth >= 8) {
       Serial.printf("Z-MUSIC ADPCM_LIST: too many nested lists at %s\n", path.c_str());
-      return;
+      return false;
     }
     File file = SD.open(path);
     const size_t size = file && !file.isDirectory() ? file.size() : 0;
     if (!size || size > MAX_ZMD_SIZE) {
       Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
-      return;
+      return false;
     }
     using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
     Buffer source(static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
@@ -351,7 +363,7 @@ struct SampleImport {
                     heap_caps_free);
     if (!source || !compiled || file.read(source.get(), size) != size) {
       Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
-      return;
+      return false;
     }
     file.close();
     unsigned line;
@@ -360,11 +372,11 @@ struct SampleImport {
                                            line, error, nullptr);
     if (!compiledSize) {
       Serial.printf("Z-MUSIC ADPCM_LIST: %s:%u: %s\n", path.c_str(), line, error);
-      return;
+      return false;
     }
     source.reset();
     // 原版の self_output はリストを開く前後でカレントディレクトリを変えない。
-    read(compiled.get(), compiledSize, folder, depth + 1, beforeBlock);
+    return read(compiled.get(), compiledSize, folder, depth + 1, beforeBlock);
   }
 };
 
@@ -550,6 +562,10 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
 
   SampleImport samples(label, reference, hasData);
   samples.read(nullptr, 0, folder);
+  if (!reference && !samples.listLabel.isEmpty()) {
+    label = samples.listLabel;
+    if (samples.listMissing) label += " (missing)";
+  }
   if (!samples.hasData) return label;
   if (!decodeAdpcmSamples()) {
     Serial.printf("Z-MUSIC: decoded PCM exceeds capacity for %s\n", label.c_str());
