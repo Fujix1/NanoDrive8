@@ -163,21 +163,6 @@ void setup() {
   // Lovyanの初期化で上書きされるので、initDisp();の後に呼び出す
   FM.begin();
 
-  // MIDI モードでは SD カードから曲順を構築し、USB ホストを起動する。
-  if (ND::currentMode == MODE_MIDI) {
-    FM.reset();
-    Leds.init();
-    otg_start();
-    if (ndFile.mountSD() && fileTree.begin("/")) {
-      ndFile.restoreSelection();
-    }
-    if (!ndFile.currentNode) Serial.println("[ERROR] No playable MIDI file.");
-    cfgWindow.init();
-    midiModeShow();
-    input.setEnabled(true);
-    return;
-  }
-
   // プレーヤーとシリアルで使用する鍵盤・メーター画像を、受信開始前に初期化する。
   visualWindow.init();
 
@@ -204,6 +189,7 @@ void setup() {
   if (!ndFile.init()) {
     ESP.restart();
   }
+  if (ND::currentMode == MODE_MIDI) otg_start(ndFile.data, MAX_MDX_SIZE);
 
   Serial.printf("Flash - %'d Bytes at %'d\n", ESP.getFlashChipSize(), ESP.getFlashChipSpeed());
   //
@@ -238,6 +224,11 @@ void setup() {
   ndFile.restoreSelection();
 
   if (!ndFile.currentNode) {
+    if (ND::currentMode == MODE_MIDI) {
+      playerWindow.dispData.type = "--";
+      playerWindow.show();
+      return;
+    }
     lcd.printf("[ERROR] No playable file.\n");
     exit;
   }
@@ -261,8 +252,38 @@ void setup() {
   vgm.startTick = micros64();
 }
 
+static void processSmf() {
+  static bool handledEnd = false;
+  const auto status = MIDI.status();
+  if (!status.outputReady && ND::isPaused) {
+    cancelPlayHoldCountdown();
+    ND::isPaused = false;
+  }
+  if (status.playback != OTG_PLAYBACK_DONE) {
+    handledEnd = false;
+    return;
+  }
+  if (handledEnd || !status.outputReady) return;
+  handledEnd = true;
+  switch (ndConfig.get(CFG_REPEAT)) {
+    case REPEAT_ONE:
+      ndFile.filePlay(0);
+      break;
+    case REPEAT_FOLDER:
+      ndFile.filePlay(1);
+      break;
+    case REPEAT_ALL:
+      if (fileTree.getNextFileNode(ndFile.currentNode, false)) {
+        ndFile.filePlay(1);
+      } else {
+        ndFile.dirPlay(1);
+      }
+      break;
+  }
+}
+
 void loop() {
-  if (ND::currentMode != MODE_PLAYER) {
+  if (ND::currentMode == MODE_SERIAL) {
     while (1) {
       input.inputHandler();
       vTaskDelay(1);
@@ -282,10 +303,14 @@ void loop() {
     }
 #endif
     else if ((ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) &&
-             ND::canPlay && !ND::isPaused) {
-      processZMusic();
+             ND::canPlay) {
+      monitorZMusicMidi();
+      if (ND::canPlay && !ND::isPaused) processZMusic();
+    } else if (ND::fileFormat == FileFormat::SMF) {
+      processSmf();
     }
     ndFile.processPendingPlayRequest();
     input.inputHandler();
+    if (ND::currentMode == MODE_MIDI && (!ND::canPlay || ND::isPaused)) vTaskDelay(1);
   }
 }

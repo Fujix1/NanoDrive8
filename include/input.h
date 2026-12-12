@@ -16,6 +16,8 @@ typedef enum {
   btn10 = 10,
   btn20 = 20,
   btn60 = 60,
+  btnMidiToggle,
+  btnMidiStop,
 } Button;
 
 enum class event {

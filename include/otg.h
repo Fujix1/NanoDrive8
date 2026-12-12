@@ -3,6 +3,7 @@
 
 #include <esp_err.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -53,7 +54,8 @@ typedef struct {
   char title[OTG_TITLE_CAPACITY];
 } otg_status_t;
 
-void otg_start(void);
+// Call otg_close_file() before the player reuses the supplied file buffer.
+void otg_start(uint8_t* cache, size_t capacity);
 // Open an SMF from a mounted VFS path after otg_start().
 esp_err_t otg_open_file(const char* path);
 esp_err_t otg_open_sd_track(const char* path, uint32_t number, uint32_t count);
@@ -62,8 +64,17 @@ esp_err_t otg_play_sd_track(const char* path, uint32_t number, uint32_t count);
 void otg_play(void);
 void otg_pause(void);
 void otg_reset(void);
+void otg_close_file(void);
 void otg_request_playback(void);  // Toggle play/pause.
 otg_status_t otg_get_status(void);
+
+// A new value is published on every change of MIDI output availability. Bit 0 is readiness.
+uint32_t otg_midi_connection(void);
+bool otg_begin_midi_stream(uint32_t connection);
+// Prioritize Note On over selected controls on other channels within this song tick.
+void otg_set_midi_tick(bool active);
+bool otg_send_midi_bytes(const uint8_t* data, size_t size);
+bool otg_midi_stream_pending(void);
 
 #ifdef __cplusplus
 }
@@ -80,6 +91,7 @@ class MidiPlayer {
   }
   void pause() const { otg_pause(); }
   void reset() const { otg_reset(); }
+  void close() const { otg_close_file(); }
   otg_status_t status() const { return otg_get_status(); }
 };
 

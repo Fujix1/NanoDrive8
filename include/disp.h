@@ -81,10 +81,9 @@ void serialModeUpdateFooter();
 void serialModeResetVisual();
 void serialModeDraw();  // シリアルモード画面描画
 
-void midiModeShow();  // MIDI モード画面表示
 
 // 現在の画面表示モード
-enum class ViewMode { Player, Config, Serial, Visual, Browser, Midi };
+enum class ViewMode { Player, Config, Serial, Visual, Browser };
 
 // 画面 クラス
 class Disp {

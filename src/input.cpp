@@ -86,6 +86,11 @@ bool isPlayHoldCountdownActive() {
 static void finishPlayHold() {
   holdCountdownActive = false;
   drawHoldTimestamp(0);
+  if (ND::fileFormat == FileFormat::SMF) {
+    ND::isPaused = false;
+    otg_play();
+    return;
+  }
   nju72342.unmute();
   if (ND::fileFormat == FileFormat::VGM || ND::fileFormat == FileFormat::VGZ) {
     vgm.startTick = micros64() + 1000;
@@ -148,6 +153,7 @@ static void updateHoldCountdown() {
 
 static bool releasePlayHold() {
   if (!ND::isPaused) return false;
+  if (ND::fileFormat == FileFormat::SMF && !MIDI.status().outputReady) return false;
 
   if (ndConfig.get(CFG_PAUSE) == HOLD_3SEC) {
     if (!holdCountdownActive) {
@@ -232,12 +238,9 @@ static void dispatchEncoderStep(int8_t direction) {
   switch (disp.currentView) {
     case ViewMode::Player:
     case ViewMode::Visual:
-      if (ND::currentMode == MODE_PLAYER) {
+      if (ND::currentMode != MODE_SERIAL) {
         ndFile.filePlay(direction > 0 ? 1 : -1);
       }
-      break;
-    case ViewMode::Midi:
-      ndFile.filePlay(direction > 0 ? 1 : -1);
       break;
     case ViewMode::Config:
     case ViewMode::Browser:
@@ -415,7 +418,6 @@ static void postKey(int key) {
 // キーリピートタイマーハンドラ
 static void hKeyRepeat(TimerHandle_t) {
   if (activeKey < 0) return;
-  if (activeKey == btn10 && disp.currentView == ViewMode::Midi) return;
 
   if (keyRepeatState == KeyRepeatState::Waiting) {
     postKey(activeKey);
@@ -454,6 +456,9 @@ void IRAM_ATTR TCA8418_irq(void*) {
 void tcaTask(void* arg) {
   tcaTaskHandle = xTaskGetCurrentTaskHandle();
   bool btn00UsedForVolume = false;
+  ViewMode midiPressedView = ViewMode::Serial;
+  uint32_t midiKeyPressedAt = 0;
+  int midiPressedKey = -1;
   while (1) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // 割り込みくるまで待機
 
@@ -467,6 +472,27 @@ void tcaTask(void* arg) {
       }
 
       int key = (k & 0x7F) - 1;
+      const bool pressed = (k & 0x80) != 0;
+      const ViewMode currentView = disp.currentView;
+      // SMF の長押しだけを再生操作に使い、短押しは Player と同じ操作にする。
+      if (!pressed && key == midiPressedKey) {
+        midiPressedKey = -1;
+        if (currentView == midiPressedView && ND::fileFormat == FileFormat::SMF) {
+          const bool longPress = millis() - midiKeyPressedAt >= INPUT_REPEAT_DELAY;
+          input.inputBuffer = longPress ? (key == btn20 ? btnMidiToggle : btnMidiStop)
+                                        : static_cast<Button>(key);
+        }
+        continue;
+      }
+      if (pressed && midiPressedKey < 0 && ND::fileFormat == FileFormat::SMF &&
+          isPlaybackView(currentView) &&
+          ((key == btn20 && btn00PressedView.load() != currentView) ||
+           (key == btn60 && !shouldIgnoreEncoderButtonPress(key)))) {
+        midiPressedKey = key;
+        midiPressedView = currentView;
+        midiKeyPressedAt = millis();
+        continue;
+      }
 
       if ((key & 0x01) == 0) {  // カラム0
                                 // Serial.printf("key: %d\n", key);
@@ -487,7 +513,7 @@ void tcaTask(void* arg) {
         } else if (key == btn10 || key == btn20) {
           if (k & 0x80) {
             const ViewMode view = disp.currentView;
-            if (ND::currentMode == MODE_PLAYER && isPlaybackView(view) &&
+            if (ND::currentMode != MODE_SERIAL && isPlaybackView(view) &&
                 btn00PressedView.load() == view) {
               btn00UsedForVolume = true;
               const int8_t step = key == btn10 ? -1 : 1;
@@ -570,9 +596,6 @@ void eventLoop(void* pvPrams) {
           playerWindow.eventHandler(event);
           break;
         }
-        case ViewMode::Midi:
-          if (event == event::Option) cfgWindow.show();
-          break;
         case ViewMode::Config: {
           cfgWindow.eventHandler(event);
           break;
@@ -735,6 +758,21 @@ void Input::inputHandler() {
   }
   if (key == btnNONE) return;
 
+  if (key == btnMidiToggle || key == btnMidiStop) {
+    inputBuffer = btnNONE;
+    if (isPlaybackView(view) && ND::fileFormat == FileFormat::SMF) {
+      if (key == btnMidiStop) {
+        cancelPlayHoldCountdown();
+        ND::isPaused = false;
+        MIDI.reset();
+        drawHoldTimestamp(0);
+      } else if (!releasePlayHold()) {
+        otg_request_playback();
+      }
+    }
+    return;
+  }
+
   const bool isControlSet2 = ndConfig.get(CFG_CONTROL) == CTRL_2;
 
   // 入力処理
@@ -772,19 +810,6 @@ void Input::inputHandler() {
           sendEventToQueue(event::EncClick);
           break;
       }
-      break;
-    }
-    case ViewMode::Midi: {
-      if (key == btn10) {
-        const otg_status_t status = MIDI.status();
-        if (status.playback == OTG_PLAYBACK_PLAYING) {
-          MIDI.pause();
-        } else if (status.outputReady) {
-          ndFile.filePlay(0);
-        }
-      }
-      if (key == btn60) MIDI.reset();
-      if (key == btn20) sendEventToQueue(event::Option);
       break;
     }
     case ViewMode::Config: {  // 設定ウィンドウのとき

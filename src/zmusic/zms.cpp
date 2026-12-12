@@ -1093,8 +1093,7 @@ struct Track {
         if (!inRange(n, 1, 32)) return false;
         const int channel = channelNumber(n, !extended && midiChannelBase);
         adpcm = isAdpcm(channel);
-        if (isMidi(channel)) return false;
-        midi = false;
+        midi = isMidi(channel);
         out->bytes({0xa3, static_cast<unsigned>(channel)});
         return true;
       }
@@ -1450,8 +1449,7 @@ struct Compiler {
     if (in.word("MT32_PART_SETUP")) return rolandSetup(in, emit, Mt32PartSetup);
     const bool exclusive = in.word("EXCLUSIVE");
     if (exclusive || in.word("MIDI_DATA")) {
-      in.spaces();
-      return in.consume('{') && commonMidiData(in, exclusive, emit) && in.consume('}');
+      return openParameters(in) && commonMidiData(in, exclusive, emit) && in.consume('}');
     }
     const uint8_t* start = in.p;
     in.line();
@@ -1898,9 +1896,7 @@ struct Compiler {
       else { put(0x7f); put(0); put(0); }
       put(0);
     } else {
-      in.separators();
-      if (in.consume('=')) in.spaces();
-      if (!in.consume('{')) return false;
+      if (!openParameters(in)) return false;
       switch (type) {
         case Sc55Reserve: put(0x40); put(1); put(0x10); break;
         case Sc55Reverb: put(0x40); put(1); put(0x30); break;
@@ -1941,7 +1937,12 @@ struct Compiler {
         for (unsigned i = 0; i < 16; ++i) if (i != 9) put(values[i]);
       }
     }
-    if (count < 4 || count > 65528) return false;
+    // 原版の .ROLAND_EXCLUSIVE は空のデータを送らず、アドレス3バイトだけの指定も送る。
+    if (type == Exclusive && count == 0) {
+      if (emit && !writer.full) writer.pos = lengthOffset - 1;
+      return !writer.full;
+    }
+    if ((type != Exclusive && count < 4) || count > 65528) return false;
     if (emit) {
       writer.patchWord(lengthOffset, count + 7);
       writer.bytes({(0u - sum) & 127, 0xf7});

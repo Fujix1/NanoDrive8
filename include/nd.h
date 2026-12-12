@@ -51,10 +51,11 @@ enum class FileFormat {
   ZMD3,
   ZMS2,
   ZMS3,
+  SMF,
 };
 
 const std::vector<String> FORMAT_LABEL = {"--",  "VGM",  "VGZ",  "MDX",  "XGM1", "XGM2",
-                                          "S98", "ZMD2", "ZMD3", "ZMS2", "ZMS3"};
+                                          "S98", "ZMD2", "ZMD3", "ZMS2", "ZMS3", "MIDI"};
 
 class ND {
  public:

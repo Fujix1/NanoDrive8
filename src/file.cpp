@@ -411,6 +411,10 @@ bool NDFile::init() {
   // メモリ確保
   psramInit();  // ALWAYS CALL THIS BEFORE USING THE PSRAM
   data = (u8_t*)ps_calloc(MAX_FILE_SIZE, sizeof(u8_t));
+  if (!data) {
+    Serial.println("ERROR: Playback PSRAM allocation failed.");
+    return false;
+  }
 
   // PSRAMキャッシュ確保
   for (int i = 0; i < NUM_CACHE; i++) {
@@ -446,6 +450,10 @@ bool NDFile::init() {
 
 //----------------------------------------------------------------------
 // ファイル開いてPSRAMに配置
+static bool isMidiExtension(const char* ext) {
+  return ext && (strcasecmp(ext, ".mid") == 0 || strcasecmp(ext, ".midi") == 0);
+}
+
 FileFormat NDFile::readFile(String path, bool* unassignedMml, bool* hlzd) {
   int n = 0;
   size = 0;
@@ -454,6 +462,12 @@ FileFormat NDFile::readFile(String path, bool* unassignedMml, bool* hlzd) {
   MDX.isLZX = false;
   Serial.printf("readFile: %s\n", path.c_str());
 
+  const char* ext = strrchr(path.c_str(), '.');
+  if (ND::currentMode == MODE_MIDI && isMidiExtension(ext)) {
+    accessMode = ACCESS_PSRAM;
+    return FileFormat::SMF;
+  }
+
   hFile = SD.open(path.c_str());
   if (!hFile) {
     showError("ERROR: Failed to open file.\n" + path);
@@ -461,7 +475,6 @@ FileFormat NDFile::readFile(String path, bool* unassignedMml, bool* hlzd) {
     return FileFormat::Unknown;
   }
 
-  const char* ext = strrchr(path.c_str(), '.');
   const bool isZms = ext && strcasecmp(ext, ".zms") == 0;
   const bool isZmd = ext && strcasecmp(ext, ".zmd") == 0;
   if (!isZms && !isZmd) invalidateZMusicPcmCache();
@@ -866,16 +879,10 @@ u32_t NDFile::readPDX(String name) {
 }
 
 //----------------------------------------------------------------------
-static esp_err_t loadMidiNode(Node* node, const String& path, bool play) {
-  const int fileIndex = fileTree.getFileIndexInParent(node);
-  const uint32_t number = fileIndex >= 0 ? fileIndex + 1 : 0;
-  const uint32_t count = node->parent ? node->parent->fileCount : 0;
-  return play ? MIDI.play(path.c_str(), number, count) : MIDI.open(path.c_str(), number, count);
-}
-
 // 起動時の曲選択を復元する。
 void NDFile::restoreSelection() {
   String savedNodePath = ndConfig.loadNodePath();
+  // 通常モードでは MIDI ファイルがツリーにないため、先頭の曲を選ぶ。
   Node* savedNode = fileTree.findNodeByPath(savedNodePath);
   Node* firstDir = fileTree.getNextDirNode(fileTree.getRoot());
   Node* firstFile = firstDir ? fileTree.getNextFileNode(firstDir, false) : nullptr;
@@ -911,9 +918,6 @@ void NDFile::restoreSelection() {
       break;
   }
 
-  if (ND::currentMode == MODE_MIDI && currentNode) {
-    loadMidiNode(currentNode, fileTree.getFullPath(currentNode), false);
-  }
 }
 
 // ディレクトリ内の 次曲再生。マイナスは前の曲
@@ -950,7 +954,7 @@ bool NDFile::filePlay(int count) {
   if (!targetFile) {
     return false;
   }
-  return _playNode(targetFile, count != 0);
+  return _playNode(targetFile);
 }
 
 //----------------------------------------------------------------------
@@ -1163,22 +1167,12 @@ Node* NDFile::_advanceRandomState(RandomSequenceState& state, int count) {
   return target;
 }
 
-bool NDFile::_playNode(Node* node, bool restartMidi) {
+bool NDFile::_playNode(Node* node) {
   if (!node || node->type != NODE_TYPE_FILE) return false;
 
   Node* prevNode = currentNode;
   currentNode = node;
   const String path = fileTree.getFullPath(node);
-  if (ND::currentMode == MODE_MIDI) {
-    // 新しい曲のヘッダを描けるまで、切り替え途中の状態を画面に出さない。
-    lockDrawing();
-    if (restartMidi || prevNode != node) MIDI.reset();
-    const bool opened = loadMidiNode(node, path, true) == ESP_OK;
-    unlockDrawing();
-
-    if (opened) ndConfig.saveNodePath(path);
-    return opened;
-  }
   browserWindow.onCurrentNodeChanged(prevNode, currentNode);
   return openFile(path);
 }
@@ -1191,7 +1185,7 @@ bool NDFile::_playRandomFile(int count) {
   }
 
   if (count == 0) {
-    return _playNode(currentNode, false);
+    return _playNode(currentNode);
   }
 
   int currentIndex = fileTree.getFileIndexInParent(currentNode);
@@ -1214,7 +1208,7 @@ bool NDFile::_playRandomAll(int count) {
   }
 
   if (count == 0) {
-    return _playNode(currentNode, false);
+    return _playNode(currentNode);
   }
 
   int currentIndex = fileTree.getGlobalFileIndex(currentNode);
@@ -1383,7 +1377,7 @@ static void folderVolumeSaveTask(void*) {
 }
 
 bool NDFile::adjustFolderVolume(int8_t step) {
-  if (ND::currentMode != MODE_PLAYER || !ND::canPlay) return false;
+  if (ND::currentMode == MODE_SERIAL || !ND::canPlay) return false;
   Node* dir = _getCurrentDirNode();
   if (!dir) return false;
 
@@ -1460,6 +1454,8 @@ bool NDFile::openFile(String path) {
     return false;
   }
 
+  // Stop USB output and release the SMF buffer before loading the next song.
+  if (ND::currentMode == MODE_MIDI) MIDI.close();
   Leds.resetBeat();
   okim6258.pausePcmProducerForLoad();
   FM.reset();
@@ -1478,7 +1474,32 @@ bool NDFile::openFile(String path) {
   }
 
   bool openedWithoutPlayback = false;
+  bool startMidi = false;
   switch (ND::fileFormat) {
+    case FileFormat::SMF: {
+      const auto number = static_cast<u32_t>(fileTree.getFileIndexInParent(currentNode) + 1);
+      const auto count = static_cast<u32_t>(currentNode->parent->fileCount);
+      const bool outputReadyAtSelection = MIDI.status().outputReady;
+      const esp_err_t result = MIDI.open(path.c_str(), number, count);
+      const auto status = MIDI.status();
+      const String filename(currentNode->name);
+      const String title = status.title[0] ? String(status.title) : filename;
+      const String folder = fileTree.getFullPath(currentNode->parent);
+      const char* detail = status.quickTime ? "QuickTime" : "";
+      const bool failed = result != ESP_OK;
+      playerWindow.updateDisp({title, title, filename, filename, folder, folder,
+                               failed ? "MIDI Load Error" : "",
+                               failed ? "MIDI 読み込みエラー" : "", detail, "--", "--",
+                               FORMAT_LABEL[(int)FileFormat::SMF], 0, number, count, false});
+      if (!failed && outputReadyAtSelection && status.outputReady) {
+        ND::isPaused = ndConfig.get(CFG_PAUSE) != HOLD_NONE;
+        if (ND::isPaused && ndConfig.get(CFG_PAUSE) == HOLD_3SEC)
+          playerWindow.dispData.time = -3;
+        startMidi = !ND::isPaused;
+      }
+      openedWithoutPlayback = true;
+      break;
+    }
     case FileFormat::VGM: {
       ND::canPlay = vgm.ready();
       break;
@@ -1509,6 +1530,7 @@ bool NDFile::openFile(String path) {
       const String sampleFile = result == ZMUSIC_TIMING_DATA
                                     ? String()
                                     : prepareZMusicPcm(folder, playable, zpdHlzd);
+      if (prepareZMusicMidi(folder)) playable = true;
       const bool hlzd = zmsHlzd || zpdHlzd;
       openedWithoutPlayback = !playable;
       const bool soundEffect = !zmusic_has_zmd_header(data, size);
@@ -1524,6 +1546,9 @@ bool NDFile::openFile(String path) {
       } else if (result == ZMUSIC_TIMING_DATA) {
         statusEn = "Timing data";
         statusJa = "タイミングデータ";
+      } else if (!playable && zmusic_has_midi_output()) {
+        statusEn = "MIDI";
+        statusJa = "MIDI";
       }
       String midiDevices;
       if (soundEffect) {
@@ -1582,6 +1607,7 @@ bool NDFile::openFile(String path) {
   nju72342.panReset();
 
   xSemaphoreGive(spFileOpen);
+  if (startMidi) otg_play();
   if (!ND::isPaused) {
     nju72342.unmute();
   }
@@ -1850,9 +1876,7 @@ bool FileTree::_isTargetFile(const char* filename) {
   const char* ext = strrchr(filename, '.');
   if (!ext) return false;
   // 大文字小文字を区別せずに比較
-  if (ND::currentMode == MODE_MIDI) {
-    return strcasecmp(ext, ".mid") == 0 || strcasecmp(ext, ".midi") == 0;
-  }
+  if (ND::currentMode == MODE_MIDI && isMidiExtension(ext)) return true;
   if (strcasecmp(ext, ".vgm") == 0) return true;
   if (strcasecmp(ext, ".vgz") == 0) return true;
   if (strcasecmp(ext, ".mdx") == 0) return true;

@@ -122,7 +122,7 @@ class NDFile {
   RandomSequenceState _allFileRandomState;
 
   Node* _getCurrentDirNode() const;
-  bool _playNode(Node* node, bool restartMidi = true);
+  bool _playNode(Node* node);
   bool _playRandomFile(int count);
   bool _playRandomAll(int count);
   Node* _advanceRandomState(RandomSequenceState& state, int count);

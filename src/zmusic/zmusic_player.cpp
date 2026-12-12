@@ -7,9 +7,11 @@
 #include <memory>
 
 #include "file.h"
+#include "input.h"
 #include "keyinfo.h"
 #include "leds.h"
 #include "okim6258.h"
+#include "otg.h"
 #include "sjis.h"
 #include "unlz.h"
 
@@ -19,6 +21,13 @@ uint64_t nextTick;
 std::atomic<uint32_t> elapsedSeconds{0};
 std::atomic<uint32_t> tempoBpm{0};
 void* workspace;
+String midiFolder;
+uint32_t midiConnection;
+bool watchMidiConnection;
+bool midiStreaming;
+bool midiSetupPending;
+bool midiEnding;
+bool midiWriteFailed;
 struct ZpdCache {
   ZMusicPcmSample samples[ZMUSIC_ZPD_SAMPLES];
   uint32_t decodedOffsets[ZMUSIC_ZPD_SAMPLES];
@@ -503,11 +512,46 @@ void showNote(uint8_t channel, int note) {
   KeyBoard.set(YM2151, channel, note < 12 ? NoteInfo{0, 0} : NoteInfo{note / 12 - 1, note % 12});
 }
 
-void finishSong() {
+void writeMidi(const uint8_t* data, size_t size) {
+  if (!midiWriteFailed && !otg_send_midi_bytes(data, size)) midiWriteFailed = true;
+}
+
+void sendMidiDump(const uint8_t* filename, size_t length) {
+  if (midiWriteFailed) return;
+  String name = pcmFilename(filename, length);
+  if (name.lastIndexOf('.') <= name.lastIndexOf('/')) name += ".MDD";
+  const String path = pcmPath(midiFolder, name);
+  File file = SD.open(path);
+  if (!file || file.isDirectory()) {
+    Serial.printf("Z-MUSIC MIDI: cannot read %s\n", path.c_str());
+    return;
+  }
+  uint8_t buffer[256];
+  while (!midiWriteFailed) {
+    const size_t size = file.read(buffer, sizeof(buffer));
+    if (!size) break;
+    writeMidi(buffer, size);
+  }
+}
+
+void resetMidiPlayback() {
+  if (midiStreaming) MIDI.reset();
+  zmusic_enable_midi(nullptr);
+  watchMidiConnection = midiStreaming = midiSetupPending = midiEnding = midiWriteFailed = false;
+}
+
+void stopZMusic() {
+  resetMidiPlayback();
   zmusic_stop();
   ND::canPlay = false;
+  cancelPlayHoldCountdown();
+  ND::isPaused = false;
   Leds.resetBeat();
   if (okim6258.state.zmusicPcmActive) nju72342.panMute();
+}
+
+void finishSong() {
+  stopZMusic();
   switch (ndConfig.get(CFG_REPEAT)) {
     case REPEAT_ONE:
       ndFile.filePlay(0);
@@ -528,6 +572,8 @@ void finishSong() {
 
 ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
   firstTick = nextTick = 0;
+  // The file loader has already reset USB output before replacing the song data.
+  watchMidiConnection = midiStreaming = midiSetupPending = midiEnding = midiWriteFailed = false;
   elapsedSeconds.store(0, std::memory_order_relaxed);
   pcmPan = PAN_CENTER;
   const size_t workspaceSize = zmusic_workspace_size();
@@ -535,6 +581,23 @@ ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
   const ZMusicLoadResult result = zmusic_load(data, size, {writeOpm, showNote}, workspace, workspaceSize);
   tempoBpm.store(result == ZMUSIC_INVALID ? 0 : zmusic_tempo_bpm(), std::memory_order_relaxed);
   return result;
+}
+
+bool prepareZMusicMidi(const String& folder) {
+  if (ND::currentMode != MODE_MIDI || !zmusic_has_midi_output()) return false;
+  watchMidiConnection = true;
+  midiConnection = otg_midi_connection();
+  midiStreaming = otg_begin_midi_stream(midiConnection);
+  if (!midiStreaming) return false;
+  midiFolder = folder;
+  midiSetupPending = true;
+  zmusic_enable_midi(writeMidi);
+  return true;
+}
+
+void monitorZMusicMidi() {
+  // Starting or stopping USB MIDI in the middle would skip the song's initial settings.
+  if (watchMidiConnection && otg_midi_connection() != midiConnection) stopZMusic();
 }
 
 void invalidateZMusicPcmCache() {
@@ -595,7 +658,23 @@ uint16_t zmusicTempoBpm() {
 }
 
 void processZMusic() {
+  if (midiWriteFailed) {
+    Serial.println("Z-MUSIC MIDI: USB output interrupted.");
+    stopZMusic();
+    return;
+  }
   if (nju72342.fadeOutStatus == FADEOUT_COMPLETED) {
+    finishSong();
+    return;
+  }
+
+  if (midiSetupPending) {
+    midiSetupPending = false;
+    zmusic_send_midi_setup(sendMidiDump);
+    return;
+  }
+  if (midiStreaming && (nextTick == 0 || midiEnding) && otg_midi_stream_pending()) return;
+  if (midiEnding) {
     finishSong();
     return;
   }
@@ -605,15 +684,19 @@ void processZMusic() {
   if (now < nextTick) return;
 
   Leds.tickBeat(zmusic_whole_note_ticks(), zmusic_interval_us());
-  if (!zmusic_tick()) {
+  if (midiStreaming) otg_set_midi_tick(true);
+  const bool playing = zmusic_tick();
+  if (midiStreaming) otg_set_midi_tick(false);
+  if (!playing) {
     size_t offset;
     uint8_t command;
     if (zmusic_command_error(&offset, &command)) {
-      ND::canPlay = false;
-      Leds.resetBeat();
-      if (okim6258.state.zmusicPcmActive) nju72342.panMute();
+      stopZMusic();
       Serial.printf("ZMD2: unsupported or invalid command %02X at offset %u\n", command,
                     static_cast<unsigned>(offset));
+    } else if (midiStreaming) {
+      zmusic_stop();
+      midiEnding = true;
     } else {
       finishSong();
     }

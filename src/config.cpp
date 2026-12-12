@@ -14,6 +14,8 @@
 #include "okim6258.h"
 
 Preferences preferences;
+static constexpr const char* kNodePathKey = "node_path";
+static constexpr const char* kLegacyMidiNodePathKey = "midi_node_path";
 static constexpr const char* kLastViewKey = "last_view";
 static portMUX_TYPE lastViewMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -249,13 +251,9 @@ void NDConfig::saveCfgNow() {
   applyCfg();
 }
 
-static const char* nodePathKey() {
-  return ND::currentMode == MODE_MIDI ? "midi_node_path" : "node_path";
-}
-
 // 最後に開いたノード保存
 void NDConfig::saveNodePath(const String& nodePath) {
-  preferences.putString(nodePathKey(), nodePath);
+  preferences.putString(kNodePathKey, nodePath);
   // Serial.printf("save: node_path %s\n", nodePath.c_str());
 }
 
@@ -305,7 +303,8 @@ void NDConfig::loadCfg() {
 
 // 最後に開いたノード取得
 String NDConfig::loadNodePath() {
-  return preferences.getString(nodePathKey());
+  if (preferences.isKey(kNodePathKey)) return preferences.getString(kNodePathKey);
+  return preferences.getString(kLegacyMidiNodePathKey);
 }
 
 tLastView NDConfig::loadLastView() {

@@ -239,7 +239,7 @@ static bool drawVisualHeaderText(LGFX_Sprite& target, int y, bool toFrameBuffer,
   if (text[0] != '\0') {
     LGFX_Sprite& source = visualHeaderWork;
     if (source.width() == 0) return false;
-    disp.render.loadFont(font, fontSize);
+    if (disp.render.loadFont(font, fontSize) != 0) return false;
     disp.render.setFontSize(kVisualHeaderFontSize);
     const int width = target.height();
     // 桁数が増えた場合も、隣接する表示領域にかからないよう文字列の幅を収める。
@@ -549,15 +549,18 @@ void serialModeResetVisual() {
 }
 
 static Label lblTitle =
-    Label(0, 28, LCD_W, C_ACCENT_LIGHT, C_BASEBG, 21, SCROLL_SPEED_TITLE, Align::TopCenter);
+    Label(0, 26, LCD_W, C_ACCENT_LIGHT, C_BASEBG, 21, SCROLL_SPEED_TITLE, Align::TopCenter);
 static Label lblGame =
-    Label(0, 53, LCD_W, C_LIGHTGRAY, C_BASEBG, 16, SCROLL_SPEED_GAME, Align::TopCenter);
+    Label(0, 51, LCD_W, C_LIGHTGRAY, C_BASEBG, 16, SCROLL_SPEED_GAME, Align::TopCenter);
+static constexpr int kPlayerDetailsY = 204;
 static Label lblAuthor =
-    Label(28, 232, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
+    Label(28, kPlayerDetailsY + 20, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR,
+          Align::TopLeft);
 static Label lblSystem =
-    Label(28, 210, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
-static Label lblMidiFormat =
-    Label(28, 255, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
+    Label(28, kPlayerDetailsY, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR, Align::TopLeft);
+static Label lblDetail =
+    Label(28, kPlayerDetailsY + 41, LCD_W - 28, C_GRAY, C_BASEBG, 17, SCROLL_SPEED_AUTHOR,
+          Align::TopLeft);
 static RotatedLabel lblSongTitle =
     RotatedLabel(133, 0, 268, TFT_WHITE, C_BASEBG, 17, SCROLL_SPEED_TITLE, Align::TopLeft);
 
@@ -573,6 +576,7 @@ static void preparePlayerLabels(const tDispData& data) {
     lblAuthor.prepareCaption(data.authorEn);
     lblSystem.prepareCaption(data.systemEn);
   }
+  lblDetail.prepareCaption(data.date);
 }
 
 static void drawPreparedPlayerLabels() {
@@ -580,6 +584,7 @@ static void drawPreparedPlayerLabels() {
   lblGame.drawPrepared();
   lblAuthor.drawPrepared();
   lblSystem.drawPrepared();
+  lblDetail.drawPrepared();
 }
 
 static String getVisualSongTitle(const tDispData& data) {
@@ -830,34 +835,34 @@ void Label::prepareCaption(const String& newCaption) {
   if (_caption != newCaption || _sprite.width() == 0) {
     _enabled = false;
     _caption = newCaption;
+    _sprite.deleteSprite();
 
     OpenFontRender ofr;
 
     ofr.setUseRenderTask(false);
 
     ofr.setDrawer(_sprite);
-    ofr.loadFont(fontMain, sizeof(fontMain));
+    if (ofr.loadFont(fontMain, sizeof(fontMain)) != 0) return;
 
     ofr.setFontSize(_fontSize);
     ofr.setFontColor(_fontColor, _bgColor);
     _textWidth = ofr.getTextWidth(_caption.c_str());
     _devWidth = ofr.getTextWidth(TITLE_DEVIDER) + ofr.getTextWidth("/");
-    _sprite.deleteSprite();
     _sprite.setPsram(true);
 
     String renderCaption = _caption;
-    if (_textWidth > _labelWidth) {
+    _isScrolling = _textWidth > _labelWidth &&
+                   _sprite.createSprite(_textWidth + _devWidth, _fontSize) != nullptr;
+    if (_isScrolling) {
       renderCaption += TITLE_DEVIDER;
-      _isScrolling = true;
-      _sprite.createSprite(_textWidth + _devWidth, _fontSize);
 
       ofr.setAlignment(Align::TopLeft);
       ofr.setCursor(0, 0);
     } else {
-      _isScrolling = false;
-      _sprite.createSprite(_labelWidth, _fontSize);
-      ofr.setAlignment(_textAlign);
-      if (_textAlign == Align::TopCenter) {
+      if (_sprite.createSprite(_labelWidth, _fontSize) == nullptr) return;
+      const Align align = _textWidth > _labelWidth ? Align::TopLeft : _textAlign;
+      ofr.setAlignment(align);
+      if (align == Align::TopCenter) {
         ofr.setCursor(_labelWidth / 2, 0);
       } else {
         ofr.setCursor(0, 0);
@@ -941,31 +946,29 @@ void RotatedLabel::prepareCaption(const String& newCaption) {
   if (_caption != newCaption || _sprite.width() == 0) {
     _enabled = false;
     _caption = newCaption;
+    _sprite.deleteSprite();
 
     OpenFontRender ofr;
     LGFX_Sprite source(&lcd);
     String renderCaption = _caption;
 
     ofr.setUseRenderTask(false);
-    ofr.loadFont(fontMain, sizeof(fontMain));
+    if (ofr.loadFont(fontMain, sizeof(fontMain)) != 0) return;
     ofr.setFontSize(_fontSize);
     _textWidth = ofr.getTextWidth(_caption.c_str());
     _devWidth = ofr.getTextWidth(TITLE_DEVIDER) + ofr.getTextWidth("/");
 
-    _sprite.deleteSprite();
     _sprite.setPsram(true);
     source.setPsram(true);
 
-    if (_textWidth > _labelHeight) {
+    _isScrolling = _textWidth > _labelHeight;
+    if (_isScrolling) {
       renderCaption += TITLE_DEVIDER;
-      _isScrolling = true;
-      source.createSprite(_textWidth + _devWidth, _fontSize);
-      _sprite.createSprite(_fontSize, _textWidth + _devWidth);
-    } else {
-      _isScrolling = false;
-      source.createSprite(_textWidth > 0 ? _textWidth : 1, _fontSize);
-      _sprite.createSprite(_fontSize, _labelHeight > 0 ? _labelHeight : 1);
     }
+    const int sourceWidth = _isScrolling ? _textWidth + _devWidth : std::max(1, (int)_textWidth);
+    const int targetHeight = _isScrolling ? sourceWidth : std::max(1, (int)_labelHeight);
+    if (source.createSprite(sourceWidth, _fontSize) == nullptr ||
+        _sprite.createSprite(_fontSize, targetHeight) == nullptr) return;
 
     source.fillSprite(_bgColor);
     _sprite.fillSprite(_bgColor);
@@ -1071,27 +1074,28 @@ static std::atomic<bool> serialFooterPending{false};
 static std::atomic<uint32_t> serialYmClock{4000000};
 static std::atomic<uint32_t> serialOkiClock{8000000};
 static void drawPendingSerialFooter();
-static void updateMidiUsbLabels();
+static void updatePlayerMidiFooter(const otg_status_t& status);
 
 static void dispUpdateWorker() {
   if (ND::currentMode == MODE_SERIAL) drawPendingSerialFooter();
   switch (disp.currentView) {
-    case ViewMode::Midi:
-      updateMidiUsbLabels();
-      break;
     case ViewMode::Player: {  // プレイヤーのとき
+      const otg_status_t midiStatus = ND::currentMode == MODE_MIDI ? MIDI.status() : otg_status_t{};
       if (xSemaphoreTake(spFrameBuffer, 0) == pdTRUE) {
         lcd.startWrite();
+        if (ND::currentMode == MODE_MIDI && disp.currentView == ViewMode::Player)
+          updatePlayerMidiFooter(midiStatus);
         lblTitle.update();
         lblGame.update();
         lblAuthor.update();
         lblSystem.update();
+        lblDetail.update();
         lcd.setClipRect(0, 0, LCD_W, LCD_H);
         lcd.endWrite();
         xSemaphoreGive(spFrameBuffer);
       }
       int64_t sec = playerWindow.dispData.time;
-      if (ND::canPlay == false || ND::isPaused) {
+      if ((!ND::canPlay && ND::fileFormat != FileFormat::SMF) || ND::isPaused) {
         if (ND::isPaused) {
           // カウントダウン中だけは点滅させず、残り秒数を常時表示する。
           const bool visible = isPlayHoldCountdownActive() || ((millis() / 500) & 1) == 0;
@@ -1105,6 +1109,8 @@ static void dispUpdateWorker() {
         sec = MDX.getCurrentTimeSec();
       } else if (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
         sec = zmusicElapsedSeconds();
+      } else if (ND::fileFormat == FileFormat::SMF) {
+        sec = midiStatus.positionUs / 1000000;
       } else {
         return;
       }
@@ -1118,6 +1124,15 @@ static void dispUpdateWorker() {
     case ViewMode::Visual: {  // ビジュアルモードのとき
       if (ND::currentMode == MODE_SERIAL) {
         visualWindow.update();
+        return;
+      }
+      if (ND::fileFormat == FileFormat::SMF && !ND::isPaused) {
+        const int64_t sec = MIDI.status().positionUs / 1000000;
+        visualWindow.updateLabels();
+        if (playerWindow.dispData.time != sec) {
+          visualWindow.updateHeader(sec);
+          playerWindow.dispData.time = sec;
+        }
         return;
       }
       int64_t sec = playerWindow.dispData.time;
@@ -1204,11 +1219,12 @@ void IRAM_ATTR dispTimerHandler(void* param) {
  */
 
 bool openPNG(String path, bool AA = false, bool toSprite = true) {
+  static constexpr int kScreenshotY = 72;
   if (!loadPNG(path, AA)) {
     const String& error = getPNGErrorMessage();
     if (error != "") {
       frameBuffer.setFont(&fonts::Font2);
-      frameBuffer.setCursor(0, 77);
+      frameBuffer.setCursor(0, kScreenshotY + 2);
       frameBuffer.printf("%s", error.c_str());
     }
     return false;
@@ -1216,9 +1232,9 @@ bool openPNG(String path, bool AA = false, bool toSprite = true) {
 
   LGFX_Sprite& pngSprite = getPNGSprite();
   if (toSprite) {
-    pngSprite.pushSprite(&frameBuffer, 0, 75);
+    pngSprite.pushSprite(&frameBuffer, 0, kScreenshotY);
   } else {
-    pngSprite.pushSprite(&lcd, 0, 75);
+    pngSprite.pushSprite(&lcd, 0, kScreenshotY);
   }
 
   return true;
@@ -1300,24 +1316,94 @@ Disp disp;
 void PlayerWindow::init() {
 }
 
+static constexpr int kPlayerFooterY = 267;
+static constexpr int kPlayerFooterHeight = LCD_H - kPlayerFooterY;
+static constexpr int kPlayerFooterChip1Y = kPlayerFooterY + 4;
+static constexpr int kPlayerFooterChip2Y = kPlayerFooterY + 21;
+static constexpr int kPlayerFooterChip3Y = kPlayerFooterY + 38;
+
+static const char* shownMidiConnection = "";
+
+static const char* midiConnectionLabel(const otg_status_t& status) {
+  const bool ja = ndConfig.get(CFG_LANG) == LANG_JA;
+  if (status.state == OTG_STATE_ERROR || status.error != ESP_OK)
+    return ja ? "USB接続エラー" : "USB Error";
+  if (status.outputReady) return "MIDI Connceted";
+  if (status.state == OTG_STATE_CONNECTED &&
+      (status.device == OTG_DEVICE_MIDI_NO_OUT || status.device == OTG_DEVICE_MIDI_IN))
+    return ja ? "MIDI出力なし" : "MIDI Output Unavailable";
+  return "No MIDI";
+}
+
+static void drawPlayerMidiFooter(const char* label) {
+  static constexpr int x = 27;
+  static constexpr int y = kPlayerFooterChip3Y + 1;
+  static constexpr int width = LCD_W - x - 2;
+  static constexpr int height = 14;
+  frameBuffer.fillRect(x, y, width, height, C_DARK);
+  disp.render.setDrawer(frameBuffer);
+  disp.render.loadFont(fontMain, sizeof(fontMain));
+  disp.render.setFontSize(13);
+  disp.render.setFontColor(C_YELLOW, C_DARK);
+  disp.render.setAlignment(Align::TopLeft);
+  disp.render.setCursor(x, y);
+  disp.render.printf("%s", label);
+  disp.render.unloadFont();
+  shownMidiConnection = label;
+}
+
+static void updatePlayerMidiFooter(const otg_status_t& status) {
+  const char* label = midiConnectionLabel(status);
+  if (strcmp(shownMidiConnection, label) == 0) return;
+  drawPlayerMidiFooter(label);
+  lcd.setClipRect(27, kPlayerFooterChip3Y + 1, LCD_W - 29, 14);
+  frameBuffer.pushSprite(0, 0);
+  lcd.clearClipRect();
+}
+
+static void drawPlayerFooterBackground() {
+  frameBuffer.fillRoundRect(1, kPlayerFooterY, LCD_W - 2, kPlayerFooterHeight, 2, C_DARK);
+}
+
+static void drawPlayerFooterChips(const String& chip0, const String& chip1) {
+  frameBuffer.fillRoundRect(6, kPlayerFooterChip1Y, 17, 14, 2, C_FOOTER_ACTIVE);
+  frameBuffer.fillRoundRect(6, kPlayerFooterChip2Y, 17, 14, 2, C_FOOTER_ACTIVE);
+  frameBuffer.fillRoundRect(6, kPlayerFooterChip3Y, 17, 14, 2, C_FOOTER_ACTIVE);
+
+  disp.render.setFontSize(13);
+  disp.render.setFontColor(C_YELLOW, C_DARK);
+  disp.render.setCursor(27, kPlayerFooterChip1Y + 1);
+  disp.render.printf("%s", chip0.c_str());
+  disp.render.setCursor(27, kPlayerFooterChip2Y + 2);
+  disp.render.printf("%s", chip1.c_str());
+  disp.render.setCursor(27, kPlayerFooterChip3Y + 2);
+  disp.render.printf("--");
+
+  disp.render.setFontColor(C_LIGHTGRAY, C_FOOTER_INACTIVE);
+  disp.render.setCursor(11, kPlayerFooterChip1Y + 1);
+  disp.render.printf("1");
+  disp.render.setCursor(11, kPlayerFooterChip2Y + 2);
+  disp.render.printf("2");
+  disp.render.setCursor(11, kPlayerFooterChip3Y + 2);
+  disp.render.printf("3");
+}
+
 static void drawModeBackground() {
   frameBuffer.fillSprite(C_BASEBG);
   frameBuffer.fillRect(0, 0, LCD_W, 19, C_HEADER);
   // frameBuffer.fillRect(0, 75, LCD_W, 125, C_DARK);
-  frameBuffer.fillRoundRect(1, 279, LCD_W - 2, 40, 2, C_DARK);
+  drawPlayerFooterBackground();
 }
 
 void PlayerWindow::drawBG() {  // 背景描画
   drawModeBackground();
   const bool useMdxIcons = ND::fileFormat == FileFormat::MDX || ND::fileFormat == FileFormat::ZMD2 ||
                            ND::fileFormat == FileFormat::ZMS2;
-  if (ND::currentMode == MODE_PLAYER && useMdxIcons) {
-    frameBuffer.pushImage(7, 210, ICONS_WIDTH, ICONS_HEIGHT, icons_mdx);
+  if (ND::currentMode != MODE_SERIAL && useMdxIcons) {
+    frameBuffer.pushImage(7, kPlayerDetailsY, ICONS_WIDTH, ICONS_HEIGHT, icons_mdx);
   } else {
-    frameBuffer.pushImage(7, 210, ICONS_WIDTH, ICONS_HEIGHT, icons_vgm);
+    frameBuffer.pushImage(7, kPlayerDetailsY, ICONS_WIDTH, ICONS_HEIGHT, icons2_vgm);
   }
-  frameBuffer.fillRoundRect(6, 283, 17, 14, 2, C_FOOTER_ACTIVE);
-  frameBuffer.fillRoundRect(6, 301, 17, 14, 2, C_FOOTER_ACTIVE);
 }
 
 static void drawFolderTrackCount(uint32_t number, uint32_t count) {
@@ -1344,35 +1430,18 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   disp.render.setDrawer(frameBuffer);
   disp.render.setAlignment(Align::TopLeft);
 
-  disp.render.loadFont(fontMain, sizeof(fontMain));
-  disp.render.setFontSize(16);
-  disp.render.setFontColor(C_GRAY, C_BASEBG);
-  disp.render.setCursor(27, 255);
-  disp.render.printf("%s", dispData.date.c_str());
-
   // シャッフルアイコン
   if (ndConfig.get(CFG_SHUFFLE) != TRANDOM_NO) {
+    disp.render.loadFont(fontMain, sizeof(fontMain));
     disp.render.setCursor(3, 2);
     disp.render.setFontSize(16);
     disp.render.setFontColor(C_LIGHTGRAY, C_HEADER);
     disp.render.printf("丂");
+    disp.render.unloadFont();
   }
 
-  disp.render.unloadFont();
-
   disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
-  disp.render.setFontSize(13);
-  disp.render.setFontColor(C_YELLOW, C_DARK);
-  disp.render.setCursor(27, 284);
-  disp.render.printf(dispData.chip0.c_str());
-  disp.render.setCursor(27, 303);
-  disp.render.printf(dispData.chip1.c_str());
-
-  disp.render.setFontColor(C_LIGHTGRAY, C_FOOTER_INACTIVE);
-  disp.render.setCursor(11, 284);
-  disp.render.printf("1");
-  disp.render.setCursor(11, 303);
-  disp.render.printf("2");
+  drawPlayerFooterChips(dispData.chip0, dispData.chip1);
 
   drawFolderTrackCount(dispData.no, dispData.maxFiles);
   disp.render.setFontSize(14);
@@ -1405,6 +1474,7 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   disp.render.printf(dispData.type.c_str());
 
   disp.render.unloadFont();
+  if (ND::currentMode == MODE_MIDI) drawPlayerMidiFooter(midiConnectionLabel(MIDI.status()));
 
   // ready中に生成済みなら、ここではPSRAMスプライトの転送だけで済む。
   // 言語設定が変わっていた場合に限り、この場で作り直す。
@@ -1417,18 +1487,14 @@ void PlayerWindow::redraw() {  // プレーヤー描画
   // 2) snap/[songno].png
   // 3) ***.png
 
-  String currentDir = fileTree.getFullPath(ndFile.currentNode->parent);
-  String filePngName = ndFile.currentNode->pngName ? String(ndFile.currentNode->pngName) : "";
-  String pngName =
-      ndFile.currentNode->parent->pngName ? String(ndFile.currentNode->parent->pngName) : "";
-  String filePngPath =
-      (currentDir == "/") ? "/snap/" + filePngName : currentDir + "/snap/" + filePngName;
-  String folderPngPath = (currentDir == "/") ? "/" + pngName : currentDir + "/" + pngName;
-
-  if (filePngName != "") {
-    openPNG(filePngPath, true, true);
-  } else if (pngName != "") {
-    openPNG(folderPngPath, true, true);
+  if (const Node* node = ndFile.currentNode) {
+    const String currentDir = fileTree.getFullPath(node->parent);
+    const String prefix = currentDir == "/" ? String() : currentDir;
+    if (node->pngName && *node->pngName) {
+      openPNG(prefix + "/snap/" + node->pngName, true, true);
+    } else if (node->parent->pngName && *node->parent->pngName) {
+      openPNG(prefix + "/" + node->parent->pngName, true, true);
+    }
   }
 
   frameBuffer.pushSprite(0, 0);
@@ -1446,35 +1512,20 @@ static void setSerialModeLabels() {
   lblGame.prepareCaption(String("NDSIF v") + ndsif::VERSION);
   lblAuthor.prepareCaption("--");
   lblSystem.prepareCaption("YM2151 / M6258");
+  lblDetail.prepareCaption("--");
   drawPreparedPlayerLabels();
 }
 
 // Caller holds spFrameBuffer and selects frameBuffer as the font drawer.
 static void drawSerialModeFooter() {
-  frameBuffer.fillRoundRect(1, 279, LCD_W - 2, 40, 2, C_DARK);
-  frameBuffer.fillRoundRect(6, 283, 17, 14, 2, C_FOOTER_ACTIVE);
-  frameBuffer.fillRoundRect(6, 301, 17, 14, 2, C_FOOTER_ACTIVE);
+  drawPlayerFooterBackground();
   disp.render.setAlignment(Align::TopLeft);
   disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
-  disp.render.setFontSize(13);
-  disp.render.setFontColor(C_YELLOW, C_DARK);
-  disp.render.setCursor(27, 284);
-  disp.render.printf(
-      "%s",
+  drawPlayerFooterChips(
       ND::formatChipName(static_cast<si5351Freq_t>(serialYmClock.load(std::memory_order_relaxed)),
-                         CHIP_YM2151)
-          .c_str());
-  disp.render.setCursor(27, 303);
-  disp.render.printf(
-      "%s",
+                         CHIP_YM2151),
       ND::formatChipName(static_cast<si5351Freq_t>(serialOkiClock.load(std::memory_order_relaxed)),
-                         CHIP_OKIM6258)
-          .c_str());
-  disp.render.setFontColor(C_LIGHTGRAY, C_FOOTER_INACTIVE);
-  disp.render.setCursor(11, 284);
-  disp.render.printf("1");
-  disp.render.setCursor(11, 303);
-  disp.render.printf("2");
+                         CHIP_OKIM6258));
   disp.render.unloadFont();
 }
 
@@ -1494,7 +1545,7 @@ static void drawPendingSerialFooter() {
     disp.render.setUseRenderTask(false);
     disp.render.setDrawer(frameBuffer);
     drawSerialModeFooter();
-    lcd.setClipRect(0, 279, LCD_W, 40);
+    lcd.setClipRect(0, kPlayerFooterY, LCD_W, kPlayerFooterHeight);
     frameBuffer.pushSprite(0, 0);
     lcd.clearClipRect();
   }
@@ -1515,12 +1566,6 @@ void serialModeDraw() {
 
   drawSerialModeFooter();
 
-  disp.render.loadFont(fontMain, sizeof(fontMain));
-  disp.render.setFontSize(16);
-  disp.render.setFontColor(C_GRAY, C_BASEBG);
-  disp.render.setCursor(28, 255);
-  disp.render.printf("--");
-  disp.render.unloadFont();
   setSerialModeLabels();
 
   frameBuffer.pushSprite(0, 0);
@@ -1538,8 +1583,12 @@ static LGFX_Sprite playbackTimestamp(&lcd);
 static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
   if (playbackTimestamp.width() == 0) {
     playbackTimestamp.setPsram(false);
-    playbackTimestamp.createSprite(kPlaybackTimestampWidth, kPlaybackTimestampHeight);
-    if (playbackTimestamp.width() == 0) return false;
+    if (playbackTimestamp.createSprite(kPlaybackTimestampWidth, kPlaybackTimestampHeight) ==
+        nullptr) {
+      playbackTimestamp.setPsram(true);
+      if (playbackTimestamp.createSprite(kPlaybackTimestampWidth, kPlaybackTimestampHeight) ==
+          nullptr) return false;
+    }
   }
 
   playbackTimestamp.fillSprite(C_HEADER);
@@ -1548,7 +1597,7 @@ static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
     formatTimestamp(timestamp, sizeof(timestamp), sec);
     disp.render.setDrawer(playbackTimestamp);
     disp.render.setAlignment(Align::TopCenter);
-    disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
+    if (disp.render.loadFont(nimbusBold, sizeof(nimbusBold)) != 0) return false;
     disp.render.setFontSize(14);
     disp.render.setFontColor(TFT_WHITE);
     disp.render.setCursor(kPlaybackTimestampWidth / 2, 0);
@@ -1556,141 +1605,6 @@ static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
     disp.render.unloadFont();
   }
   return true;
-}
-
-static int64_t shownMidiTimestamp = -1;
-
-static void drawMidiHeader(const otg_status_t& status, bool fullRedraw) {
-  const bool showPosition =
-      status.playback == OTG_PLAYBACK_PLAYING || status.playback == OTG_PLAYBACK_PAUSED;
-  const int64_t sec = showPosition ? status.positionUs / 1000000 : 0;
-  if (!fullRedraw && shownMidiTimestamp == sec) return;
-  if (!renderPlaybackTimestamp(sec, true)) return;
-
-  shownMidiTimestamp = sec;
-  constexpr int headerWidth = LCD_W - kPlaybackTimestampX;
-  frameBuffer.fillRect(kPlaybackTimestampX, kPlaybackTimestampY, headerWidth,
-                       kPlaybackTimestampHeight, C_HEADER);
-  playbackTimestamp.pushSprite(&frameBuffer, kPlaybackTimestampX, kPlaybackTimestampY);
-  if (status.trackNumber != 0 && status.trackCount != 0) {
-    disp.render.setDrawer(frameBuffer);
-    disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
-    drawFolderTrackCount(status.trackNumber, status.trackCount);
-    disp.render.unloadFont();
-  }
-  if (!fullRedraw) {
-    lcd.setClipRect(kPlaybackTimestampX, kPlaybackTimestampY, headerWidth,
-                    kPlaybackTimestampHeight);
-    frameBuffer.pushSprite(0, 0);
-    lcd.setClipRect(0, 0, LCD_W, LCD_H);
-  }
-}
-
-static otg_status_t shownMidiUsbStatus;
-
-static void drawMidiUsbLabels(const otg_status_t& status) {
-  const bool isJapanese = ndConfig.get(CFG_LANG) == LANG_JA;
-  const char* connection = isJapanese ? "MIDI未接続" : "MIDI Disconnected";
-  const char* ports = nullptr;
-  if (status.state == OTG_STATE_ERROR || status.error != ESP_OK) {
-    connection = isJapanese ? "接続エラー" : "Connection Error";
-  } else if (status.state == OTG_STATE_CONNECTED) {
-    switch (status.device) {
-      case OTG_DEVICE_MIDI_IN_OUT:
-        ports = isJapanese ? "MIDI IN/OUT あり" : "MIDI IN/OUT Available";
-        break;
-      case OTG_DEVICE_MIDI_OUT:
-        ports = isJapanese ? "MIDI OUT あり" : "MIDI OUT Available";
-        break;
-      case OTG_DEVICE_MIDI_IN:
-        ports = isJapanese ? "MIDI IN あり" : "MIDI IN Available";
-        break;
-      default:
-        break;
-    }
-    if (ports != nullptr) connection = isJapanese ? "MIDI接続中" : "MIDI Connected";
-  }
-
-  const char* playback = "";
-  switch (status.playback) {
-    case OTG_PLAYBACK_PLAYING:
-      playback = isJapanese ? "MIDI 再生中" : "MIDI Playing";
-      break;
-    case OTG_PLAYBACK_PAUSED:
-      playback = isJapanese ? "MIDI 一時停止中" : "MIDI Paused";
-      break;
-    case OTG_PLAYBACK_DONE:
-      playback = isJapanese ? "MIDI 再生完了" : "MIDI Finished";
-      break;
-    case OTG_PLAYBACK_ERROR:
-      playback = isJapanese ? "MIDI 再生エラー" : "MIDI Playback Error";
-      break;
-    default:
-      break;
-  }
-  if (status.fileError != ESP_OK) {
-    playback = isJapanese ? "MIDI 読み込みエラー" : "MIDI Load Error";
-  }
-
-  lblTitle.setCaption(status.title[0] == '\0' ? "--" : status.title);
-  lblGame.setCaption(playback);
-  lblSystem.setCaption(connection);
-  lblAuthor.setCaption(ports == nullptr ? "--" : ports);
-  lblMidiFormat.setCaption(status.quickTime ? (isJapanese ? "QuickTime 形式" : "QuickTime Format")
-                                            : "");
-  shownMidiUsbStatus = status;
-}
-
-static void updateMidiUsbLabels() {
-  if (xSemaphoreTake(spFrameBuffer, 0) != pdTRUE) return;
-
-  if (disp.currentView == ViewMode::Midi) {
-    const otg_status_t status = otg_get_status();
-    const bool labelsChanged = status.state != shownMidiUsbStatus.state ||
-                               status.error != shownMidiUsbStatus.error ||
-                               status.device != shownMidiUsbStatus.device ||
-                               status.playback != shownMidiUsbStatus.playback ||
-                               status.fileError != shownMidiUsbStatus.fileError ||
-                               status.trackNumber != shownMidiUsbStatus.trackNumber ||
-                               status.trackCount != shownMidiUsbStatus.trackCount ||
-                               status.quickTime != shownMidiUsbStatus.quickTime ||
-                               strcmp(status.title, shownMidiUsbStatus.title) != 0;
-    if (labelsChanged) drawMidiUsbLabels(status);
-    drawMidiHeader(status, labelsChanged);
-    if (labelsChanged) {
-      frameBuffer.pushSprite(0, 0);
-    } else {
-      lcd.startWrite();
-      lblTitle.update();
-      lcd.setClipRect(0, 0, LCD_W, LCD_H);
-      lcd.endWrite();
-    }
-  }
-  xSemaphoreGive(spFrameBuffer);
-}
-
-void midiModeShow() {
-  ScopedEncoderDisable encoderGuard;
-  xSemaphoreTake(spFrameBuffer, portMAX_DELAY);
-  disp.currentView = ViewMode::Midi;
-  drawModeBackground();
-
-  disp.render.setUseRenderTask(false);
-  disp.render.setDrawer(frameBuffer);
-  disp.render.setAlignment(Align::TopLeft);
-  disp.render.loadFont(nimbusBold, sizeof(nimbusBold));
-  disp.render.setFontSize(13);
-  disp.render.setFontColor(C_ORANGE, C_HEADER);
-  disp.render.setCursor(4, 4);
-  disp.render.printf("MIDI");
-  disp.render.unloadFont();
-
-  const otg_status_t status = otg_get_status();
-  drawMidiUsbLabels(status);
-  drawMidiHeader(status, true);
-  frameBuffer.pushSprite(0, 0);
-  disp.stopTimerDrawing = false;
-  xSemaphoreGive(spFrameBuffer);
 }
 
 void PlayerWindow::updateDisp(tDispData data) {
@@ -1774,7 +1688,7 @@ void PlayerWindow::show() {
   ScopedEncoderDisable encoderGuard;
   disp.currentView = ViewMode::Player;
   disp.lastView = ViewMode::Player;
-  if (ND::currentMode == MODE_PLAYER) {
+  if (ND::currentMode != MODE_SERIAL) {
     ndConfig.saveLastView(LAST_VIEW_PLAYER);
   }
   redraw();
@@ -1899,14 +1813,11 @@ void CFGWindow::eventHandler(event event) {
             playerWindow.show();
           break;
         }
-        if (ND::currentMode == MODE_PLAYER && ndConfig.get(CFG_CONTROL) == CTRL_2) {
+        if (ndConfig.get(CFG_CONTROL) == CTRL_2) {
           visualWindow.show();
           break;
         }
         switch (_returnView) {
-          case ViewMode::Midi:
-            midiModeShow();
-            break;
           case ViewMode::Player:
             playerWindow.show();
             break;
@@ -1977,9 +1888,7 @@ void CFGWindow::eventHandler(event event) {
       }
       case event::Menu: {
         this->close();
-        if (ND::currentMode == MODE_MIDI) {
-          midiModeShow();
-        } else if (ND::currentMode == MODE_SERIAL) {
+        if (ND::currentMode == MODE_SERIAL) {
           playerWindow.show();
         } else {
           browserWindow.show();
@@ -2374,7 +2283,7 @@ void VisualWindow::drawTimestamp(int64_t sec, bool toFrameBuffer, bool visible) 
 
 void VisualWindow::drawVolumeCorrection(bool toFrameBuffer) {
   int correction = INT8_MIN;
-  if (ND::currentMode == MODE_PLAYER) {
+  if (ND::currentMode != MODE_SERIAL) {
     correction = ndFile.getLoadingVolumeCorrectionDb();
     if (correction == INT8_MIN && ND::canPlay) {
       correction = nju72342.getVolumeCorrectionDb();
@@ -2435,13 +2344,13 @@ void VisualWindow::draw() {
   lblSongTitle.drawPrepared();
 
   // シャッフル再生のアイコン表示
-  if (ND::currentMode == MODE_PLAYER && ndConfig.get(CFG_SHUFFLE) != TRANDOM_NO) {
+  if (ND::currentMode != MODE_SERIAL && ndConfig.get(CFG_SHUFFLE) != TRANDOM_NO) {
     pushVisualSpriteToFrameBuffer(_sprShuffleOn, 154, kVisualShuffleY);
   } else {
     pushVisualSpriteToFrameBuffer(_sprShuffleOff, 154, kVisualShuffleY);
   }
 
-  drawTimestamp(playerWindow.dispData.time, true, ND::currentMode == MODE_PLAYER);
+  drawTimestamp(playerWindow.dispData.time, true, ND::currentMode != MODE_SERIAL);
   drawVolumeCorrection(true);
   frameBuffer.pushSprite(0, 0);
 
@@ -2482,7 +2391,7 @@ void VisualWindow::update() {
     u8_t levelSnapshot[16];
     u8_t noteSnapshot[16];
     u8_t zMusicPcmKeys[8];
-    const bool isZMusic = ND::currentMode == MODE_PLAYER &&
+    const bool isZMusic = ND::currentMode != MODE_SERIAL &&
                           (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2);
     u8_t ym2151ChannelMaskSnapshot;
     if (xSemaphoreTake(KeyBoard.keyinfoMutex, 0) != pdTRUE) {
@@ -2773,7 +2682,7 @@ void VisualWindow::show() {
   disp.stopTimerDrawing = true;
   disp.currentView = ViewMode::Visual;
   disp.lastView = ViewMode::Visual;
-  if (ND::currentMode == MODE_PLAYER) ndConfig.saveLastView(LAST_VIEW_VISUAL);
+  if (ND::currentMode != MODE_SERIAL) ndConfig.saveLastView(LAST_VIEW_VISUAL);
   draw();
   disp.stopTimerDrawing = false;
 }

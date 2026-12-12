@@ -35,6 +35,11 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput outp
 const uint8_t* zmusic_comment(size_t* length);
 // メタデータから判明した MIDI 機器。index は 0 始まりで、末尾は NULL。
 const char* zmusic_midi_device_name(unsigned index);
+typedef void (*ZMusicMidiOutput)(const uint8_t* data, size_t size);
+typedef void (*ZMusicMidiDump)(const uint8_t* filename, size_t length);
+bool zmusic_has_midi_output(void);
+void zmusic_enable_midi(ZMusicMidiOutput output);
+void zmusic_send_midi_setup(ZMusicMidiDump send_dump);
 const uint8_t* zmusic_zpd_name(size_t* length);
 const uint8_t* zmusic_sample_file(unsigned key);
 typedef struct {
@@ -79,6 +84,8 @@ bool zmusic_command_error(size_t* offset, uint8_t* command);
 class String;
 ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size);
 String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd);
+bool prepareZMusicMidi(const String& folder);
+void monitorZMusicMidi();
 void warmupZMusicPcm();
 void invalidateZMusicPcmCache();
 void processZMusic();

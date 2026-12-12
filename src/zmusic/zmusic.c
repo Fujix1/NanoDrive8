@@ -12,7 +12,8 @@
 #include <limits.h>
 #include <string.h>
 
-enum { FM_CHANNELS = 8, MAX_TRACKS = 80, VOICE_SIZE = 55, MAX_VOICES = 200 };
+enum { FM_CHANNELS = 8, MIDI_FIRST = 9, MIDI_LAST = 24, MAX_TRACKS = 80,
+       VOICE_SIZE = 55, MAX_VOICES = 200 };
 enum { FIRST_USER_WAVE = 8, USER_WAVES = 24 };
 enum { SYNC_IDLE, SYNC_RECEIVED, SYNC_WAITING };
 
@@ -60,6 +61,12 @@ typedef struct {
   bool active, key_on, suppress_key_off, sync_lfo, has_voice;
   uint8_t note;
   uint8_t chord_notes[8], chord_count, chord_next, chord_delay, chord_wait;
+  uint8_t midi_notes[8], midi_note_count, midi_maker, midi_device, midi_model;
+  uint8_t midi_arcc, midi_arcc_reset, midi_arcc_base, midi_modulation;
+  int8_t midi_mod_mode, midi_arcc_mode;
+  bool midi_bend_tie, midi_events;
+  int16_t midi_pitch;
+  int32_t midi_tie_pitch;
   uint8_t aftertouch[8], aftertouch_level, aftertouch_index;
   uint16_t aftertouch_wait, aftertouch_step;
   bool aftertouch_enabled, aftertouch_pending;
@@ -131,6 +138,7 @@ static Wave* waves;
 static const uint8_t** sample_files;
 static uint8_t (*voices)[VOICE_SIZE];
 static ZMusicOutput output;
+static ZMusicMidiOutput midi_output;
 static ZMusicPcmOutput pcm_output;
 static ZMusicPcmVolume pcm_volume;
 static ZMusicPcmPlaying pcm_playing;
@@ -142,13 +150,21 @@ static const uint8_t* zpd_name;
 static size_t zpd_name_length;
 static uint32_t tempo_base;
 static uint16_t tempo, timer_value;
-static bool uses_midi;
+static bool uses_midi, has_midi_output;
 static unsigned midi_families, midi_names;
 static uint16_t whole_note_ticks;
 static bool explicit_tempo;
 static bool command_failed;
 static uint8_t failed_command;
 static size_t failed_offset;
+
+static bool is_midi_channel(unsigned channel) {
+  return channel >= MIDI_FIRST && channel <= MIDI_LAST;
+}
+
+static bool is_pcm_channel(unsigned channel) {
+  return channel == FM_CHANNELS || (channel > MIDI_LAST && channel < 32);
+}
 
 bool zmusic_has_zmd_header(const uint8_t* data, size_t size) {
   static const uint8_t id[] = {0x10, 'Z', 'm', 'u', 'S', 'i', 'C'};
@@ -261,7 +277,7 @@ static void read_midi_model(uint8_t maker, uint8_t model) {
 }
 
 static void read_midi_data(const uint8_t* data, size_t size) {
-  uses_midi |= size != 0;
+  if (size) uses_midi = has_midi_output = true;
   size_t start = size;
   for (size_t i = 0; i < size; ++i) {
     if (data[i] == 0xf0) {
@@ -398,7 +414,7 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
           zpd_name_length = end - start;
         }
         if (*command == 0x62 && start != end) {
-          uses_midi = true;
+          uses_midi = has_midi_output = true;
           read_midi_names(start, end);
         }
         if (*command == 0x7f) read_midi_names(start, end);
@@ -419,8 +435,9 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
   }
 }
 
-bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
-                            ZMusicSampleDefinition* definition, const uint8_t** list) {
+static bool next_common_reference(const uint8_t* data, size_t length, size_t* cursor,
+                                  ZMusicSampleDefinition* definition,
+                                  const uint8_t** payload, size_t* midi_size, bool* midi_dump) {
   if (!data) {
     data = song;
     length = common_end;
@@ -428,33 +445,62 @@ bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
     return false;
   }
   if (!data || length < 8) return false;
-  *list = NULL;
+  *payload = NULL;
   Reader reader = {data, *cursor ? *cursor : 8, length};
   while (reader.cursor < reader.end) {
     const unsigned command = *take(&reader, 1);
     size_t size;
     switch (command) {
-      case 0x40:
-        if (!take_sample_definition(&reader, definition)) return false;
-        *cursor = reader.cursor;
-        return true;
-      case 0x60:
-        *list = take_string(&reader);
-        if (!*list) return false;
-        *definition = (ZMusicSampleDefinition){.record = *list};
-        *cursor = reader.cursor;
-        return true;
+      case 0x40: {
+        ZMusicSampleDefinition sample;
+        if (!take_sample_definition(&reader, &sample)) return false;
+        if (definition) {
+          *definition = sample;
+          *cursor = reader.cursor;
+          return true;
+        }
+        break;
+      }
+      case 0x18: {
+        const uint8_t* bytes = take_midi_data(&reader, &size);
+        if (!bytes) return false;
+        if (midi_size) {
+          *payload = bytes;
+          *midi_size = size;
+          *midi_dump = false;
+          *cursor = reader.cursor;
+          return true;
+        }
+        break;
+      }
+      case 0x60: case 0x62: {
+        const uint8_t* name = take_string(&reader);
+        if (!name) return false;
+        if (command == 0x60 && definition) {
+          *payload = name;
+          *definition = (ZMusicSampleDefinition){.record = name};
+          *cursor = reader.cursor;
+          return true;
+        }
+        if (command == 0x62 && midi_size) {
+          *payload = name;
+          *midi_size = reader.data + reader.cursor - name - 1;
+          *midi_dump = true;
+          *cursor = reader.cursor;
+          return true;
+        }
+        break;
+      }
       case 0x04: case 0x1b: if (!take(&reader, 1 + VOICE_SIZE)) return false; break;
       case 0x05: if (!take(&reader, 2)) return false; break;
       case 0x15: if (!take(&reader, 1)) return false; break;
-      case 0x18: if (!take_midi_data(&reader, &size)) return false; break;
       case 0x42: if (!take(&reader, 5)) return false; break;
       case 0x4a: {
         const uint8_t* wave = take(&reader, 6);
         if (!wave || !take(&reader, 2u * be16(wave))) return false;
         break;
       }
-      case 0x61: case 0x62: case 0x63: case 0x7f:
+      case 0x61: case 0x63: case 0x7f:
         if (!take_string(&reader)) return false;
         break;
       case 0x7e: break;
@@ -462,6 +508,11 @@ bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
     }
   }
   return false;
+}
+
+bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
+                            ZMusicSampleDefinition* definition, const uint8_t** list) {
+  return next_common_reference(data, length, cursor, definition, list, NULL, NULL);
 }
 
 bool zmusic_next_sample_definition(size_t* cursor, ZMusicSampleDefinition* definition) {
@@ -499,7 +550,7 @@ static size_t track_end(const size_t* starts, unsigned count, unsigned track, si
   return end;
 }
 
-static bool read_track_midi(Reader reader);
+static bool read_track_midi(Reader reader, bool* midi_events);
 
 static bool valid_sound_effect(const uint8_t* data, size_t size, const size_t* starts,
                                unsigned count);
@@ -511,7 +562,8 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   command_failed = false;
   song_comment = NULL;
   song_comment_length = 0;
-  uses_midi = false;
+  uses_midi = has_midi_output = false;
+  midi_output = NULL;
   midi_families = midi_names = 0;
   zpd_name = NULL;
   zpd_name_length = 0;
@@ -570,11 +622,11 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   for (unsigned i = 0; i < count; ++i) {
     const uint8_t* channel_word = data + table_start + i * 6 + 4;
     uint8_t channel = channel_word[1];
-    if (has_header) {
-      uses_midi |= channel >= 9 && channel <= 24;
-      timing_only &= read_track_midi((Reader){data, starts[i], track_end(starts, count, i, size)});
-    }
-    if (channel > FM_CHANNELS && (channel < 25 || channel > 31)) continue;
+    if (channel > 31) continue;
+    bool midi_events = is_midi_channel(channel);
+    const size_t end = track_end(starts, count, i, size);
+    timing_only &= read_track_midi((Reader){data, starts[i], end}, &midi_events);
+    if (midi_events) uses_midi = has_midi_output = true;
     has_fm |= channel < FM_CHANNELS;
     if (channel >= 25) {
       next_pcm = channel - 24 + 1;
@@ -588,15 +640,22 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
     memset(track, 0, sizeof(*track));
     track->number = i;
     track->channel = channel;
+    track->midi_events = midi_events;
     track->start = track->pc = starts[i];
-    track->end = track_end(starts, count, i, size);
+    track->end = end;
     track->active = true;
     track->pan = 3;
     track->pan_position = 64;
     track->velocity = 127;
     track->saved_velocity = 0xff;
     // Z-MUSIC v2 の PCM8 初期音量は 0x38 の減衰で、ゲイン番号 8 (等倍)。
-    track->attenuation = channel < FM_CHANNELS ? 0x15 : 0x38;
+    track->attenuation = channel < FM_CHANNELS ? 0x15 : is_midi_channel(channel) ? 0x40 : 0x38;
+    track->midi_maker = 0x41;
+    track->midi_device = 0x10;
+    track->midi_model = 0x16;
+    track->midi_arcc = 11;
+    track->midi_arcc_reset = track->midi_arcc_base = 127;
+    track->midi_mod_mode = track->midi_arcc_mode = -1;
     track->pcm_mode = 4;
     memset(track->aftertouch, 0xff, sizeof(track->aftertouch));
     track->aftertouch_level = 0xff;
@@ -617,6 +676,65 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
 const uint8_t* zmusic_comment(size_t* length) {
   *length = song_comment_length;
   return song_comment;
+}
+
+bool zmusic_has_midi_output(void) {
+  return has_midi_output;
+}
+
+void zmusic_enable_midi(ZMusicMidiOutput callback) {
+  midi_output = callback;
+}
+
+static void send_midi(const Track* track, uint8_t status, uint8_t a, uint8_t b) {
+  if (!midi_output) return;
+  const uint8_t message[] = {status | (track->channel - MIDI_FIRST), a & 127, b & 127};
+  midi_output(message, status == 0xc0 || status == 0xd0 ? 2 : 3);
+}
+
+static void midi_control(const Track* track, uint8_t number, uint8_t value) {
+  send_midi(track, 0xb0, number, value);
+}
+
+static void write_midi_volume(const Track* track) {
+  unsigned volume = 127 - track->attenuation;
+  if (track->fade_direction) volume = (volume * track->fade_gain) >> 7;
+  midi_control(track, 7, volume);
+}
+
+static void midi_bend_range(const Track* track, uint8_t range) {
+  midi_control(track, 101, 0);
+  midi_control(track, 100, 0);
+  midi_control(track, 6, range);
+}
+
+void zmusic_send_midi_setup(ZMusicMidiDump send_dump) {
+  if (!midi_output) return;
+  size_t cursor = 0, size;
+  bool dump;
+  const uint8_t* data;
+  while (next_common_reference(NULL, 0, &cursor, NULL, &data, &size, &dump)) {
+    if (dump) {
+      if (send_dump && size) send_dump(data, size);
+    } else if (size) {
+      midi_output(data, size);
+    }
+  }
+  uint16_t initialized = 0;
+  for (unsigned i = 0; i < track_count; ++i) {
+    const Track* track = &tracks[i];
+    if (!is_midi_channel(track->channel)) continue;
+    const unsigned bit = 1u << (track->channel - MIDI_FIRST);
+    if (initialized & bit) continue;
+    initialized |= bit;
+    midi_control(track, 121, 0);
+    midi_bend_range(track, 12);
+    midi_control(track, 7, 127 - track->attenuation);
+    midi_control(track, 10, track->pan_position);
+    midi_control(track, 1, 0);
+    midi_control(track, 64, 0);
+    send_midi(track, 0xe0, 0, 64);
+  }
 }
 
 const char* zmusic_midi_device_name(unsigned index) {
@@ -651,7 +769,7 @@ bool zmusic_enable_pcm(ZMusicPcmOutput callback, ZMusicPcmVolume set_volume,
   pcm_playing = is_playing;
   if (!callback) return false;
   for (unsigned i = 0; i < track_count; ++i) {
-    if (tracks[i].channel >= FM_CHANNELS) return true;
+    if (is_pcm_channel(tracks[i].channel)) return true;
   }
   return false;
 }
@@ -700,10 +818,10 @@ static unsigned command_args(uint8_t command) {
     case 0xd9: case 0xda: case 0xdb:
     case 0xa8: case 0xc5:
       return 1;
-    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x98:
+    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: case 0x98:
     case 0x9b: case 0x9c: case 0xb5: case 0xc1: case 0xc2: case 0xc4: case 0xd0:
     case 0xd5: case 0xd7: case 0xd8:
-    case 0x99: case 0xd3: case 0xe6: case 0xf1: case 0xf2:
+    case 0x99: case 0xd3: case 0xe6: case 0xf1: case 0xf2: case 0xfc: case 0xfd:
       return 2;
     case 0x9a: case 0xc3: case 0xeb: case 0xed:
       return 3;
@@ -737,7 +855,7 @@ static const uint8_t* take_track_args(Reader* reader, uint8_t command, size_t* l
   return take(reader, count);
 }
 
-static bool read_track_midi(Reader reader) {
+static bool read_track_midi(Reader reader, bool* midi_events) {
   bool timing_only = true;
   while (reader.cursor < reader.end) {
     const uint8_t command = *take(&reader, 1);
@@ -752,11 +870,12 @@ static bool read_track_midi(Reader reader) {
                    (command >= 0xf0 && command <= 0xf2);
     if (command == 0xec) {
       read_midi_data(args, length);
+      if (length) *midi_events = true;
     } else if (command == 0xeb) {
       uses_midi = true;
       read_midi_model(args[0], args[2]);
-    } else if (command == 0xea || (command == 0xa3 && args[0] >= 9 && args[0] <= 24)) {
-      uses_midi = true;
+    } else if (command == 0xea || (command == 0xa3 && is_midi_channel(args[0]))) {
+      *midi_events = true;
     }
   }
   return false;
@@ -764,12 +883,10 @@ static bool read_track_midi(Reader reader) {
 
 static bool valid_sound_effect(const uint8_t* data, size_t size, const size_t* starts,
                                unsigned count) {
-  bool playable = false;
+  if (count == 0) return false;
   for (unsigned i = 0; i < count; ++i) {
     const uint16_t channel_word = be16(data + 6 + i * 6);
     if (channel_word & 0x7fe0) return false;
-    const unsigned channel = channel_word & 31;
-    playable |= channel <= FM_CHANNELS || channel >= 25;
     Reader reader = {data, starts[i], track_end(starts, count, i, size)};
     // 効果音データには識別子がないため、全トラックの終端を検証する。
     const uint8_t* command;
@@ -782,7 +899,7 @@ static bool valid_sound_effect(const uint8_t* data, size_t size, const size_t* s
         (reader.end - reader.cursor != 1 ||
          (data[reader.cursor] != 0 && data[reader.cursor] != 0xff))) return false;
   }
-  return playable;
+  return true;
 }
 
 bool zmusic_is_zmd2_file(const uint8_t* data, size_t size) {
@@ -796,7 +913,7 @@ bool zmusic_is_zmd2_file(const uint8_t* data, size_t size) {
 
 static bool plan_track_adpcm(const Track* track, bool* samples, bool* uses_linear_pcm) {
   Reader reader = {song, track->start, track->end};
-  bool pcm_track = track->channel >= FM_CHANNELS;
+  bool pcm_track = is_pcm_channel(track->channel);
   bool adpcm = true, changed = false, branching = false, played = false;
   unsigned bank = 0;
   while (reader.cursor < reader.end) {
@@ -811,7 +928,7 @@ static bool plan_track_adpcm(const Track* track, bool* samples, bool* uses_linea
       changed |= (branching || played) && adpcm != next_adpcm;
       adpcm = next_adpcm;
     } else if (command == 0xa3) {
-      const bool next_pcm = args[0] >= FM_CHANNELS;
+      const bool next_pcm = is_pcm_channel(args[0]);
       changed |= pcm_track != next_pcm;
       pcm_track = next_pcm;
     } else if (pcm_track && (command == 0xa0 || command == 0xa1)) {
@@ -853,6 +970,10 @@ void zmusic_plan_adpcm(bool samples[ZMUSIC_ZPD_SAMPLES]) {
 }
 
 static void write_pan(const Track* track) {
+  if (is_midi_channel(track->channel)) {
+    midi_control(track, track->pan ? 10 : 7, track->pan ? track->pan_position : 0);
+    return;
+  }
   if (track->channel >= FM_CHANNELS) return;
   if (voice_owner[track->channel] && voice_owner[track->channel] != track) return;
   output.write_opm(0x20 + track->channel, (track->pan << 6) | track->feedback_algorithm);
@@ -970,7 +1091,9 @@ static void start_fade(Track* track, int speed, uint8_t fm_fade_in_gain) {
   track->fade_direction = speed > 0 ? -1 : speed < 0 ? 1 : 0;
   track->fade_speed = speed < 0 ? -speed : speed;
   track->fade_fraction = 0;
-  if (track->channel >= FM_CHANNELS) {
+  if (is_midi_channel(track->channel)) {
+    track->fade_gain = speed < 0 ? 0 : 127;
+  } else if (is_pcm_channel(track->channel)) {
     track->fade_gain = speed < 0 ? 0 : 127;
     update_pcm_volume(track);
   } else {
@@ -981,11 +1104,50 @@ static void start_fade(Track* track, int speed, uint8_t fm_fade_in_gain) {
 
 static void set_attenuation(Track* track, uint8_t attenuation) {
   track->attenuation = attenuation;
-  if (track->channel >= FM_CHANNELS) {
+  if (is_midi_channel(track->channel)) {
+    for (unsigned i = 0; i < track_count; ++i) {
+      if (tracks[i].channel == track->channel) tracks[i].attenuation = attenuation;
+    }
+    write_midi_volume(track);
+  } else if (is_pcm_channel(track->channel)) {
     if (track->gate) update_pcm_volume(track);
   } else if (track->has_voice && !track->zero_length_chord) {
     write_volume(track);
   }
+}
+
+static void write_midi_arcc(Track* track, uint8_t value) {
+  if (track->midi_arcc == 7) set_attenuation(track, 127 - (value & 127));
+  else midi_control(track, track->midi_arcc, value);
+}
+
+static void apply_velocity(Track* track) {
+  if (!is_midi_channel(track->channel)) set_attenuation(track, 127 - track->velocity);
+}
+
+static void midi_note_off(Track* track, uint8_t note, uint8_t velocity) {
+  send_midi(track, 0x80, note, velocity);
+  for (unsigned i = 0; i < track->midi_note_count; ++i) {
+    if (track->midi_notes[i] != note) continue;
+    --track->midi_note_count;
+    memmove(track->midi_notes + i, track->midi_notes + i + 1, track->midi_note_count - i);
+    break;
+  }
+  track->key_on = track->midi_note_count != 0;
+}
+
+static void midi_note_on(Track* track, uint8_t note, uint8_t velocity) {
+  for (unsigned i = 0; i < track->midi_note_count; ++i) {
+    if (track->midi_notes[i] == note) {
+      send_midi(track, 0x90, note, velocity);
+      return;
+    }
+  }
+  if (track->midi_note_count == sizeof(track->midi_notes))
+    midi_note_off(track, track->midi_notes[0], 0);
+  send_midi(track, 0x90, note, velocity);
+  track->midi_notes[track->midi_note_count++] = note;
+  track->key_on = true;
 }
 
 static void release_pcm(unsigned channel) {
@@ -1007,7 +1169,16 @@ static void start_pcm(Track* track, unsigned channel, unsigned sample, uint8_t m
 }
 
 static void key_off(Track* track) {
-  if (track->channel >= FM_CHANNELS) {
+  if (is_midi_channel(track->channel)) {
+    for (unsigned i = 0; i < track->midi_note_count; ++i)
+      send_midi(track, 0x80, track->midi_notes[i], 0);
+    track->midi_note_count = 0;
+    track->chord_next = track->chord_count = 0;
+    track->key_on = false;
+    track->zero_length_chord = false;
+    return;
+  }
+  if (is_pcm_channel(track->channel)) {
     const unsigned channel = pcm_channel(track);
     if (pcm_owner[channel] == track) release_pcm(channel);
     return;
@@ -1027,7 +1198,17 @@ static void write_channel_pitch(const Track* track, uint8_t channel, unsigned ke
   output.write_opm(0x28 + channel, (note / 12) * 16 + key_codes[note % 12]);
 }
 
-static void write_pitch(const Track* track, int modulation) {
+static void write_pitch(Track* track, int modulation) {
+  if (is_midi_channel(track->channel)) {
+    const int pitch = clamp(track->detune + track->midi_tie_pitch + track->slide_pitch + modulation,
+                            -8192, 8191);
+    if (pitch != track->midi_pitch) {
+      const unsigned value = pitch + 8192;
+      send_midi(track, 0xe0, value & 127, value >> 7);
+      track->midi_pitch = pitch;
+    }
+    return;
+  }
   const int offset = track->slide_pitch + modulation;
   if (!track->damper) {
     write_channel_pitch(track, track->channel, track->note, offset);
@@ -1038,11 +1219,19 @@ static void write_pitch(const Track* track, int modulation) {
   }
 }
 
+static void write_midi_modulation(Track* track, uint8_t value) {
+  value &= 127;
+  if (value == track->midi_modulation) return;
+  midi_control(track, 1, value);
+  track->midi_modulation = value;
+}
+
 static void apply_aftertouch(Track* track) {
   const uint8_t level = track->aftertouch[track->aftertouch_index++];
   if (level == 0xff) return;
   track->aftertouch_level = level;
-  write_volume(track);
+  if (is_midi_channel(track->channel)) send_midi(track, 0xd0, level, 0);
+  else write_volume(track);
 }
 
 static int pitch_sequence_depth(const PitchSequence* sequence) {
@@ -1193,6 +1382,81 @@ static void set_am_depth(Track* track, unsigned value) {
   sequence->wave_ticks = period;
 }
 
+static bool midi_note_is_on(const Track* track, uint8_t note) {
+  return memchr(track->midi_notes, note, track->midi_note_count) != NULL;
+}
+
+static uint8_t midi_note_velocity(const Track* track) {
+  return track->aftertouch_level == 0xff ? track->velocity : track->aftertouch_level;
+}
+
+static void prepare_midi_notes(Track* track, const uint8_t* notes, unsigned count, bool tied,
+                               bool keep_notes) {
+  if (!keep_notes) {
+    for (unsigned i = track->midi_note_count; i > 0; --i) {
+      const uint8_t note = track->midi_notes[i - 1];
+      if (tied && memchr(notes, note, count)) continue;
+      if (!track->suppress_key_off) midi_note_off(track, note, 0);
+    }
+  }
+  if (!tied && !track->modulation_hold) {
+    track->modulation_phase = 0;
+    track->modulation_wait = track->modulation_delay;
+    if (!track->modulation_enabled || track->modulation_delay) write_midi_modulation(track, 0);
+  }
+  if (track->modulation_enabled && track->pitch_sequence.data &&
+      (track->pitch_sequence.pending || (!tied && !track->modulation_hold))) {
+    if (track->midi_mod_mode < 0) {
+      PitchSequence* sequence = &track->pitch_sequence;
+      sequence->index = 0;
+      sequence->interval = track->step / 8;
+      if (!sequence->interval) sequence->interval = 1;
+      sequence->wait = sequence->interval;
+      sequence->pending = false;
+      if (sequence->data[0] & 1) write_midi_modulation(track, sequence->data[2]);
+    } else {
+      start_pitch_sequence(track);
+    }
+  }
+  if (!tied && !track->am_hold) {
+    track->am_phase = 0;
+    track->am_wait = track->am_delay;
+    track->am_level = 0;
+    if (track->midi_arcc_reset < 128 && track->am_enabled)
+      write_midi_arcc(track, track->midi_arcc_reset);
+  }
+  if (track->am_enabled && track->am_sequence.data &&
+      (track->am_sequence.pending || (!tied && !track->am_hold))) {
+    track->am_sequence.index = 0;
+    track->am_sequence.interval = track->step / 8;
+    if (!track->am_sequence.interval) track->am_sequence.interval = 1;
+    track->am_sequence.wait = track->am_sequence.interval;
+    track->am_sequence.pending = false;
+    if (track->am_sequence.data[0] & 1)
+      write_midi_arcc(track, track->am_sequence.data[1]);
+  }
+  if (track->aftertouch_enabled && (!tied || track->aftertouch_pending)) {
+    track->aftertouch_index = 1;
+    track->aftertouch_step = track->step / 8;
+    if (!track->aftertouch_step) track->aftertouch_step = 1;
+    track->aftertouch_wait = track->aftertouch_step;
+    track->aftertouch_pending = false;
+    track->aftertouch_level = track->aftertouch[0];
+  }
+  track->midi_tie_pitch = 0;
+  write_pitch(track, 0);
+}
+
+static void start_midi_note(Track* track, uint8_t note, bool tied, bool keep_notes) {
+  if (tied && !keep_notes && track->midi_bend_tie && track->midi_note_count) {
+    track->midi_tie_pitch = ((int)note - track->midi_notes[0]) * 683;
+    write_pitch(track, 0);
+    return;
+  }
+  prepare_midi_notes(track, &note, 1, tied, keep_notes);
+  if (!tied || !midi_note_is_on(track, note)) midi_note_on(track, note, midi_note_velocity(track));
+}
+
 static void start_note(Track* track, uint8_t note, bool tied) {
   if (track->channel >= FM_CHANNELS) return;
   if (track->zero_length_chord) {
@@ -1279,8 +1543,12 @@ static void start_note(Track* track, uint8_t note, bool tied) {
 
 static void start_chord_voice(Track* track) {
   const unsigned index = track->chord_next++;
-  const uint8_t channel = track->channel + index;
   const uint8_t key = track->chord_notes[index];
+  if (is_midi_channel(track->channel)) {
+    if (!midi_note_is_on(track, key)) midi_note_on(track, key, midi_note_velocity(track));
+    return;
+  }
+  const uint8_t channel = track->channel + index;
   if (key_owner[channel]) release_channel(key_owner[channel], channel);
   write_voice(track, channel);
   write_channel_pitch(track, channel, key, 0);
@@ -1297,16 +1565,21 @@ static bool start_chord(Track* track, Reader* reader) {
   track->step = be16(args);
   track->gate = be16(args + 2);
   if (!track->step || args[5] >= 128) return false;
-  if (track->channel >= FM_CHANNELS) return true;
+  if (is_pcm_channel(track->channel)) return true;
 
   track->slide_direction = 0;
   track->slide_pitch = 0;
-  start_note(track, args[5], tied);
+  const bool midi = is_midi_channel(track->channel);
+  if (!midi) start_note(track, args[5], tied);
   track->chord_count = 0;
-  for (unsigned i = 0; i < (unsigned)(FM_CHANNELS - track->channel) && args[5 + i] < 128; ++i) {
+  const unsigned limit = midi ? sizeof(track->chord_notes) : FM_CHANNELS - track->channel;
+  for (unsigned i = 0; i < limit && args[5 + i] < 128; ++i) {
     track->chord_notes[track->chord_count++] = args[5 + i];
   }
-  track->chord_next = 1;
+  track->chord_next = 0;
+  if (midi) prepare_midi_notes(track, track->chord_notes, track->chord_count, tied, false);
+  if (midi) start_chord_voice(track);
+  else track->chord_next = 1;
   track->chord_delay = track->chord_wait = tied ? 0 : args[4];
   if (!track->chord_wait) {
     while (track->chord_next < track->chord_count) start_chord_voice(track);
@@ -1331,6 +1604,21 @@ static int waveform_value(uint8_t number, uint32_t* phase, unsigned speed) {
   return signed_word(wave->samples + index * 2);
 }
 
+static void update_midi_modulation(Track* track) {
+  if (track->modulation_wait) {
+    --track->modulation_wait;
+    return;
+  }
+  PitchSequence* sequence = &track->pitch_sequence;
+  if (!sequence->data) {
+    write_midi_modulation(track, (uint8_t)track->modulation_depth);
+  } else if (sequence->wait && --sequence->wait == 0 && ++sequence->index < 8) {
+    sequence->wait = sequence->interval;
+    if (sequence->data[0] & (1u << sequence->index))
+      write_midi_modulation(track, sequence->data[2 + sequence->index * 2]);
+  }
+}
+
 static void update_pitch_effects(Track* track) {
   bool changed = false;
   if (track->slide_direction) {
@@ -1345,7 +1633,9 @@ static void update_pitch_effects(Track* track) {
     }
   }
   int modulation = 0;
-  if (track->modulation_enabled && track->pitch_sequence.data) {
+  if (track->modulation_enabled && is_midi_channel(track->channel) && track->midi_mod_mode < 0) {
+    update_midi_modulation(track);
+  } else if (track->modulation_enabled && track->pitch_sequence.data) {
     if (track->modulation_wave >= FIRST_USER_WAVE) {
       modulation = -waveform_value(track->modulation_wave, &track->modulation_phase,
                                    track->modulation_speed);
@@ -1433,6 +1723,16 @@ static void update_amplitude_modulation(Track* track) {
     --track->am_wait;
     return;
   }
+  const bool midi = is_midi_channel(track->channel);
+  if (midi && track->am_sequence.data && !track->am_sequence.pending && track->midi_arcc_mode < 0) {
+    AmplitudeSequence* sequence = &track->am_sequence;
+    if (sequence->wait && --sequence->wait == 0 && ++sequence->index < 8) {
+      sequence->wait = sequence->interval;
+      if (sequence->data[0] & (1u << sequence->index))
+        write_midi_arcc(track, sequence->data[sequence->index + 1]);
+    }
+    return;
+  }
   int level;
   if (track->am_sequence.data && !track->am_sequence.pending) {
     level = advance_am_sequence(track);
@@ -1457,7 +1757,8 @@ static void update_amplitude_modulation(Track* track) {
   }
   if (level != track->am_level) {
     track->am_level = level;
-    write_volume_mask(track, track->am_mask);
+    if (midi) write_midi_arcc(track, clamp(track->midi_arcc_base + level, 0, 127));
+    else write_volume_mask(track, track->am_mask);
   }
 }
 
@@ -1542,6 +1843,10 @@ static bool write_track_work(Track* track, uint8_t command, unsigned offset, uns
     case 0x50: case 0x51:
       track->detune = (int16_t)work_word(command, (uint16_t)track->detune, offset, value);
       break;
+    case 0x52: case 0x53:
+      if (is_midi_channel(track->channel))
+        track->detune = (int16_t)work_word(command, (uint16_t)track->detune, offset, value);
+      break;
     case 0x54: case 0x55:
       track->slide_delay = work_word(command, track->slide_delay, offset, value);
       break;
@@ -1577,6 +1882,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
        command == 0xe0 || command == 0xe2 || command == 0xfe || command == 0x9b))
     return take_track_args(reader, command, NULL) != NULL;
   const uint8_t* args;
+  const bool midi = is_midi_channel(track->channel);
   if (command <= 0x80 || command == 0xd0 || command == 0xe0 || command == 0xfe) {
     const bool wide = command == 0xe0 || command == 0xfe;
     args = take(reader, command == 0xe0 ? 11 : wide ? 5 : 2);
@@ -1603,7 +1909,19 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->gate = 0;
       return true;
     }
-    if (track->channel >= FM_CHANNELS) {
+    if (midi) {
+      if (note < 0x80) {
+        if (command != 0xe0) start_bend(track);
+        start_midi_note(track, note, tied || track->zero_length_chord, track->zero_length_chord);
+        track->zero_length_chord = false;
+        track->chord_count = track->chord_next = 0;
+      } else if (gate != (wide ? 0xffffu : 0xffu)) {
+        track->gate = 0;
+        if (!track->suppress_key_off) key_off(track);
+      }
+      return true;
+    }
+    if (is_pcm_channel(track->channel)) {
       if (note < 0x80) {
         start_pcm(track, pcm_channel(track), track->pcm_bank * 128u + note,
                   track->pcm_mode, pcm_volume_index(track), track->pan, tied);
@@ -1638,7 +1956,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         track->saved_velocity = 0xff;
         const uint8_t next = reader->cursor < reader->end ? song[reader->cursor] : 0xff;
         if (next != 0xaa && next != 0xab && next != 0xb6 && next != 0xb9 &&
-            next != 0xca && next != 0xcb) set_attenuation(track, 127 - track->velocity);
+            next != 0xca && next != 0xcb) apply_velocity(track);
       }
       return true;
     case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: {
@@ -1676,10 +1994,20 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         track->am_phase = 0;
       }
       return true;
+    case 0x99:
+      args = take(reader, 2);
+      if (!args) return false;
+      if (args[0] <= 2) track->midi_mod_mode = (int)args[0] - 1;
+      if (args[1] <= 1) track->midi_arcc_mode = (int)args[1] - 1;
+      return true;
     case 0x9a:
       args = take(reader, 3);
       if (!args) return false;
-      if (args[0] != 0xff) {
+      if (midi) {
+        if (args[0] < 128) track->midi_arcc = args[0];
+        if (args[1] != 0xff) track->midi_arcc_reset = args[1];
+        if (args[2] < 128) track->midi_arcc_base = args[2];
+      } else if (args[0] != 0xff) {
         track->am_mask = args[0] & 0x0f;
         if (track->has_voice) write_volume(track);
       }
@@ -1694,7 +2022,12 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     case 0xa1:
       args = take(reader, 1);
       if (!args || args[0] == 0 || args[0] > MAX_VOICES) return false;
-      if (track->channel >= FM_CHANNELS) {
+      if (midi) {
+        if (args[0] > 128) return false;
+        send_midi(track, 0xc0, args[0] - 1, 0);
+        return true;
+      }
+      if (is_pcm_channel(track->channel)) {
         if (args[0] > 4) return false;
         track->pcm_bank = args[0] - 1;
         return true;
@@ -1706,7 +2039,6 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       args = take(reader, 1);
       if (!args || args[0] > 31) return false;
       const uint8_t channel = args[0];
-      if (channel > FM_CHANNELS && channel < 25) return false;
       if (channel != track->channel) {
         key_off(track);
         if (track->channel < FM_CHANNELS && voice_owner[track->channel] == track)
@@ -1714,6 +2046,9 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         if (channel < FM_CHANNELS && voice_owner[channel] == track) voice_owner[channel] = NULL;
         track->damper_next = 0;
         track->gate = 0;
+        track->midi_pitch = 0;
+        track->midi_tie_pitch = 0;
+        track->midi_modulation = 0;
         track->channel = channel;
         for (unsigned i = 0; i < track_count; ++i) {
           if (tracks[i].channel != channel) continue;
@@ -1740,22 +2075,31 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       args = take(reader, 1);
       if (!args) return false;
       if (command == 0xa2) pcm_effect_mode = args[0];
-      if (track->channel >= FM_CHANNELS) track->pcm_mode = args[0];
+      if (is_pcm_channel(track->channel)) track->pcm_mode = args[0];
       return true;
     case 0xa7:
       args = take(reader, 1);
       if (!args) return false;
+      if (midi) {
+        midi_control(track, 64, args[0]);
+        return true;
+      }
       track->damper = args[0] != 0;
       if (!track->damper) {
         track->damper_next = 0;
         key_off(track);
       }
       return true;
+    case 0xa8:
+      args = take(reader, 1);
+      if (!args) return false;
+      if (midi) midi_bend_range(track, args[0]);
+      return true;
     case 0xb7:
       args = take(reader, 1);
       if (!args) return false;
       pcm_effect_pan = args[0] & 3;
-      if (track->channel >= FM_CHANNELS) track->pan = pcm_effect_pan;
+      if (is_pcm_channel(track->channel)) track->pan = pcm_effect_pan;
       return true;
     case 0xb8:
       args = take(reader, 1);
@@ -1765,7 +2109,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     case 0x9b: {
       args = take(reader, 2);
       if (!args) return false;
-      const unsigned channel = track->channel >= FM_CHANNELS ? pcm_channel(track) : 0;
+      const unsigned channel = is_pcm_channel(track->channel) ? pcm_channel(track) : 0;
       if (pcm_effect_protected) {
         if (pcm_playing ? pcm_playing(channel) : pcm_owner[channel] != NULL) return true;
         pcm_effect_protected = false;
@@ -1785,7 +2129,12 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       // 原版のコンパイラは r*0 を $AD/$CD, $80 に変換する。
       if (args[0] == 0x80 || args[0] == 0xd0) return true;
       if (args[0] > 0x80) return false;
-      if (track->channel >= FM_CHANNELS) {
+      if (midi) {
+        start_midi_note(track, args[0], track->gate != 0 || track->zero_length_chord, command == 0xcd);
+        track->zero_length_chord = command == 0xcd;
+        return true;
+      }
+      if (is_pcm_channel(track->channel)) {
         start_pcm(track, pcm_channel(track), track->pcm_bank * 128u + args[0],
                   track->pcm_mode, pcm_volume_index(track), track->pan, command == 0xcd);
         return true;
@@ -1830,6 +2179,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       static const uint8_t pan_positions[] = {64, 0, 127, 64};
       track->pan = command & 3;
       track->pan_position = pan_positions[track->pan];
+      if (midi && track->pan == 0) track->velocity = 0;
       write_pan(track);
       return true;
     }
@@ -1841,6 +2191,10 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     case 0xb5:
       args = take(reader, 2);
       if (!args) return false;
+      if (midi) {
+        midi_control(track, args[0], args[1]);
+        return true;
+      }
       if (args[0] == 0x12) set_timer(args[1]);
       if (args[0] < 0x10 || args[0] > 0x14) output.write_opm(args[0], args[1]);
       return true;
@@ -1863,7 +2217,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         const int change = command == 0xca ? args[0] : -(int)args[0];
         track->velocity = clamp(track->velocity + change, 0, 127);
       }
-      set_attenuation(track, 127 - track->velocity);
+      apply_velocity(track);
       return true;
     case 0xd9: case 0xda: case 0xdb:
       args = take(reader, 1);
@@ -1875,7 +2229,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         const int change = command == 0xda ? args[0] : -(int)args[0];
         track->velocity = clamp(track->saved_velocity + change, 0, 127);
       }
-      set_attenuation(track, 127 - track->velocity);
+      apply_velocity(track);
       return true;
     case 0xbb:
       args = take(reader, 1);
@@ -1883,7 +2237,9 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->modulation_enabled = args[0] != 0;
       track->modulation_phase = 0;
       track->modulation_wait = track->modulation_delay;
-      if (!track->modulation_enabled && track->key_on && key_owner[track->channel] == track)
+      if (midi && !track->modulation_enabled) write_midi_modulation(track, 0);
+      if (!track->modulation_enabled && (midi ||
+          (track->channel < FM_CHANNELS && track->key_on && key_owner[track->channel] == track)))
         write_pitch(track, 0);
       return true;
     case 0xbc:
@@ -1892,6 +2248,8 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->am_enabled = args[0] != 0;
       if (!track->am_enabled) {
         track->am_level = 0;
+        if (midi && track->midi_arcc_reset < 128)
+          write_midi_arcc(track, track->midi_arcc_reset);
         if (track->has_voice) write_volume_mask(track, track->am_mask);
       }
       return true;
@@ -1966,6 +2324,11 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       return true;
     case 0xc1: case 0xc2: case 0xc3: case 0xc4:
       return repeat_command(track, reader, command);
+    case 0xc5:
+      args = take(reader, 1);
+      if (!args) return false;
+      track->midi_bend_tie = args[0] != 0;
+      return true;
     case 0xc7:
       args = take(reader, 1);
       if (!args) return false;
@@ -1973,6 +2336,10 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->am_enabled = (args[0] & 2) != 0;
       track->bend_enabled = (args[0] & 4) != 0;
       if (!track->am_enabled) track->am_level = 0;
+      if (midi && !track->modulation_enabled) {
+        write_midi_modulation(track, 0);
+        write_pitch(track, 0);
+      }
       set_aftertouch_enabled(track, (args[0] & 8) != 0);
       return true;
     case 0xcc: {
@@ -1991,17 +2358,34 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       }
       return true;
     }
-    case 0xd1:
-      args = take(reader, 4);
+    case 0x96: case 0x97: case 0xd1:
+      args = take(reader, command == 0xd1 ? 4 : 2);
       if (!args) return false;
-      track->detune = signed_word(args);
+      if (command == 0xd1) track->detune = signed_word(args + (midi ? 2 : 0));
+      else track->detune = clamp(track->detune + (command == 0x96 ? 1 : -1) * (int)be16(args),
+                                midi ? -8192 : -7680, midi ? 8191 : 7680);
       track->bend_enabled = false;
       if (track->bend_slide) {
         track->slide_pitch = 0;
         track->slide_direction = 0;
         track->bend_slide = false;
       }
-      if (track->key_on && key_owner[track->channel] == track) write_pitch(track, 0);
+      if (midi || (track->channel < FM_CHANNELS && track->key_on && key_owner[track->channel] == track))
+        write_pitch(track, 0);
+      return true;
+    case 0xd2: case 0xd3:
+      args = take(reader, command == 0xd2 ? 4 : 2);
+      if (!args) return false;
+      if (!midi) return true;
+      if (command == 0xd3) {
+        midi_control(track, 0, args[0]);
+        midi_control(track, 32, args[1]);
+      } else {
+        midi_control(track, 99, args[0]);
+        midi_control(track, 98, args[1]);
+        midi_control(track, 6, args[2]);
+        if (args[3] < 128) midi_control(track, 38, args[3]);
+      }
       return true;
     case 0xd5: case 0xd7: case 0xd8:
       args = take(reader, 2);
@@ -2026,8 +2410,8 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     case 0xe1:
       args = take(reader, 11);
       if (!args) return false;
-      track->detune = signed_word(args);
-      track->bend_delta = signed_word(args + 2);
+      track->detune = signed_word(args + (midi ? 4 : 0));
+      track->bend_delta = signed_word(args + (midi ? 6 : 2));
       track->bend_delay = be16(args + 8);
       track->bend_enabled = args[10] != 0;
       return true;
@@ -2056,10 +2440,46 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       if (am_delay != 0xffff) track->am_delay = am_delay;
       return true;
     }
-    case 0xea:
+    case 0xea: case 0xec: {
+      size_t length;
+      args = take_track_args(reader, command, &length);
+      if (!args) return false;
+      if (midi_output && command == 0xea) {
+        const uint8_t header[] = {0xf0, track->midi_maker, track->midi_device, track->midi_model, 0x12};
+        const uint8_t end = 0xf7;
+        midi_output(header, sizeof(header));
+        midi_output(args, length - 1);  // $FF は ZMD 上の終端。
+        midi_output(&end, 1);
+      } else if (midi_output) {
+        midi_output(args, length);
+      }
+      return true;
+    }
     case 0xeb:
-    case 0xec:
-      return take_track_args(reader, command, NULL) != NULL;
+      args = take(reader, 3);
+      if (!args) return false;
+      track->midi_maker = args[0] & 127;
+      track->midi_device = args[1] & 127;
+      track->midi_model = args[2] & 127;
+      return true;
+    case 0xed:
+      args = take(reader, 3);
+      if (!args) return false;
+      if (midi && track->midi_maker == 0x41 && track->midi_model == 0x16) {
+        if (midi_output && args[0] > 0 && args[0] < 128) {
+          const uint8_t address = args[0] <= 8 ? (args[0] - 1) * 16 + 6 : 6;
+          const uint8_t page = args[0] <= 8 ? 0 : 1;
+          const uint8_t value = args[1] & 1;
+          const uint8_t checksum = (128 - (3 + page + address + value)) & 127;
+          const uint8_t message[] = {0xf0, 0x41, track->midi_device, 0x16, 0x12,
+                                     3, page, address, value, checksum, 0xf7};
+          midi_output(message, sizeof(message));
+        }
+      } else if (midi) {
+        if (args[0] < 128) midi_control(track, 91, args[0]);
+        if (args[1] < 128) midi_control(track, 93, args[1]);
+      }
+      return true;
     case 0xee:
       args = take(reader, 17);
       if (!args) return false;
@@ -2086,6 +2506,15 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       if (!args || be16(args) > reader->cursor - track->start) return false;
       reader->cursor -= be16(args);
       return true;
+    case 0xfc: case 0xfd:
+      args = take(reader, 2);
+      if (!args || args[0] >= 128 || args[1] >= 128) return false;
+      if (midi && command == 0xfc) midi_note_off(track, args[0], args[1]);
+      if (midi && command == 0xfd) {
+        track->velocity = args[1];
+        midi_note_on(track, args[0], args[1]);
+      }
+      return true;
     case 0xff:
       track->active = false;
       key_off(track);
@@ -2095,15 +2524,41 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
   }
 }
 
-static bool advance_fade(Track* track) {
+static bool advance_fade(Track* track, uint16_t* midi_fade_channels) {
   if (!track->fade_direction) return true;
   // 原版と同様に毎tickで速度値を加え、繰り上がるたびにゲインを1段動かす。
-  const bool pcm = track->channel >= FM_CHANNELS;
+  const bool midi = is_midi_channel(track->channel);
+  const bool pcm = is_pcm_channel(track->channel);
   uint8_t speed = track->fade_speed;
   if (pcm) speed *= track->fade_direction > 0 ? 2 : 3;
+  if (midi) speed *= 2;
   const unsigned fraction = track->fade_fraction + speed;
   track->fade_fraction = fraction;
   if (fraction < 256) return true;
+
+  if (midi) {
+    // 原版の fo_flg と同様に、同じ MIDI CH へのフェード出力は毎 tick 1 回まで。
+    const uint16_t channel_bit = 1u << (track->channel - MIDI_FIRST);
+    if (!(*midi_fade_channels & channel_bit)) {
+      *midi_fade_channels |= channel_bit;
+      write_midi_volume(track);
+    }
+    track->fade_gain += track->fade_direction;
+    if (track->fade_gain && track->fade_gain <= 128) return true;
+
+    const bool fading_in = track->fade_direction > 0;
+    for (unsigned i = 0; i < track_count; ++i) {
+      Track* other = &tracks[i];
+      if (!other->active || other->channel != track->channel) continue;
+      other->fade_direction = 0;
+      if (!fading_in) {
+        key_off(other);
+        other->active = false;
+      }
+    }
+    return fading_in;
+  }
+
   const uint8_t previous_volume = pcm ? pcm_volume_index(track) : 0;
   track->fade_gain += track->fade_direction;
   if (track->fade_gain == 128) track->fade_direction = 0;
@@ -2118,17 +2573,19 @@ static bool advance_fade(Track* track) {
   return false;
 }
 
-static void advance_track(Track* track) {
-  if (!advance_fade(track)) return;
+static void advance_track(Track* track, uint16_t* midi_fade_channels) {
+  if (!advance_fade(track, midi_fade_channels)) return;
   if (track->sync_state == SYNC_WAITING) return;
-  if (track->gate && --track->gate == 0 && !track->suppress_key_off && !track->damper)
+  const bool midi = is_midi_channel(track->channel);
+  if (track->gate && --track->gate == 0 && !track->suppress_key_off && (!track->damper || midi))
     key_off(track);
   if (track->step && --track->step) {
     if (track->chord_next < track->chord_count && --track->chord_wait == 0) {
       start_chord_voice(track);
       track->chord_wait = track->chord_delay;
     }
-    if (track->key_on && key_owner[track->channel] == track) {
+    if (track->key_on && (midi ||
+        (track->channel < FM_CHANNELS && key_owner[track->channel] == track))) {
       update_pitch_effects(track);
       update_amplitude_modulation(track);
     }
@@ -2161,13 +2618,20 @@ static void advance_track(Track* track) {
   failed_command = reader.cursor < reader.end ? song[reader.cursor] : 0;
 }
 
+static bool track_has_output(const Track* track) {
+  if (track->channel < FM_CHANNELS) return true;
+  if (track->midi_events && midi_output) return true;
+  return is_pcm_channel(track->channel) && pcm_output != NULL;
+}
+
 bool zmusic_tick(void) {
+  uint16_t midi_fade_channels = 0;
   for (unsigned i = 0; i < track_count; ++i) {
     Track* track = &tracks[i];
     if (!track->active) continue;
-    advance_track(track);
+    advance_track(track, &midi_fade_channels);
     if (command_failed) {
-      if (track->channel >= FM_CHANNELS) {
+      if (track->channel >= FM_CHANNELS && !(track->midi_events && midi_output)) {
         key_off(track);
         track->active = false;
         command_failed = false;
@@ -2178,7 +2642,7 @@ bool zmusic_tick(void) {
     }
   }
   for (unsigned i = 0; i < track_count; ++i) {
-    if (tracks[i].active && (tracks[i].channel < FM_CHANNELS || pcm_output)) return true;
+    if (tracks[i].active && track_has_output(&tracks[i])) return true;
   }
   return false;
 }
@@ -2207,7 +2671,7 @@ bool zmusic_reached_loop_count(unsigned count) {
   if (count == 0) return false;
   bool playing = false;
   for (unsigned i = 0; i < track_count; ++i) {
-    if (!tracks[i].active || (!pcm_output && tracks[i].channel >= FM_CHANNELS)) continue;
+    if (!tracks[i].active || !track_has_output(&tracks[i])) continue;
     if (tracks[i].loops < count) return false;
     playing = true;
   }
