@@ -39,6 +39,10 @@ struct ZpdCache {
 constexpr uint32_t kNotDecoded = UINT32_MAX;
 ZpdCache* zpdCache;
 String cachedZpdPath;
+String cachedListPath;
+String cachedListFolder;
+size_t cachedListSize;
+time_t cachedListDate;
 size_t cachedZpdSize;
 time_t cachedZpdDate;
 tPan pcmPan = PAN_CENTER;
@@ -264,6 +268,15 @@ String pcmPath(const String& folder, const String& name) {
   return name.startsWith("/") ? name : folder + (folder == "/" ? "" : "/") + name;
 }
 
+String findPcmList(const String& folder, const String& base, const char* firstExtension,
+                   const char* secondExtension) {
+  for (const char* extension : {firstExtension, secondExtension}) {
+    const String name = base + extension;
+    if (SD.exists(pcmPath(folder, name))) return name;
+  }
+  return {};
+}
+
 bool applySampleDefinition(const ZMusicSampleDefinition& definition, const String& folder,
                            const String& name) {
   const unsigned key = definition.key;
@@ -306,11 +319,12 @@ struct SampleImport {
   const char* listError = nullptr;
 
   SampleImport(String& label, const uint8_t* block, bool ready)
-      : label(label), block(block), cacheReady(ready), hasData(ready) {
-    if (ready) {
-      for (unsigned key = 0; key < ZMUSIC_ZPD_SAMPLES; ++key)
-        definedByBlock[key] = zpdCache->samples[key].size != 0;
-    }
+      : label(label), block(block), cacheReady(ready), hasData(ready) {}
+
+  void rememberBlockSamples() {
+    if (!hasData) return;
+    for (unsigned key = 0; key < ZMUSIC_ZPD_SAMPLES; ++key)
+      definedByBlock[key] = zpdCache->samples[key].size != 0;
   }
 
   bool read(const uint8_t* data, size_t size, const String& folder, unsigned depth = 0,
@@ -324,8 +338,11 @@ struct SampleImport {
       if (list) {
         if (*list) {
           String name = pcmFilename(list, std::strlen(reinterpret_cast<const char*>(list)));
-          if (name.lastIndexOf('.') <= name.lastIndexOf('/')) name += ".CNF";
-          const bool loaded = readList(folder, name, depth, overwrittenByBlock);
+          if (name.lastIndexOf('.') <= name.lastIndexOf('/')) {
+            const String found = findPcmList(folder, name, ".CNF", ".ZPL");
+            name = found.isEmpty() ? name + ".CNF" : found;
+          }
+          const bool loaded = readList(pcmPath(folder, name), folder, depth, overwrittenByBlock);
           complete &= loaded;
           if (!depth) {
             if (listLabel.isEmpty()) listLabel = name;
@@ -353,8 +370,7 @@ struct SampleImport {
     return complete;
   }
 
-  bool readList(const String& folder, const String& name, unsigned depth, bool beforeBlock) {
-    const String path = pcmPath(folder, name);
+  bool readList(const String& path, const String& folder, unsigned depth, bool beforeBlock) {
     if (depth >= 8) {
       Serial.printf("Z-MUSIC ADPCM_LIST: too many nested lists at %s\n", path.c_str());
       return false;
@@ -366,6 +382,16 @@ struct SampleImport {
       Serial.printf("Z-MUSIC ADPCM_LIST: cannot read %s\n", path.c_str());
       return false;
     }
+    // 単独で読み込んだリストだけを再利用する。相対パスの基準も一致させる。
+    const time_t date = file.getLastWrite();
+    if (!depth && cachedListPath.equalsIgnoreCase(path) &&
+        cachedListFolder.equalsIgnoreCase(folder) && cachedListSize == size &&
+        cachedListDate == date) {
+      cacheReady = hasData = true;
+      Serial.printf("Z-MUSIC PCM list cache hit: %s\n", path.c_str());
+      return true;
+    }
+    const bool standalone = !depth && !cacheReady;
     using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
     Buffer source(static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
                   heap_caps_free);
@@ -398,7 +424,14 @@ struct SampleImport {
     }
     source.reset();
     // 原版の self_output はリストを開く前後でカレントディレクトリを変えない。
-    return read(compiled.get(), compiledSize, folder, depth + 1, beforeBlock);
+    const bool complete = read(compiled.get(), compiledSize, folder, depth + 1, beforeBlock);
+    if (standalone && complete && hasData) {
+      cachedListPath = path;
+      cachedListFolder = folder;
+      cachedListSize = size;
+      cachedListDate = date;
+    }
+    return complete;
   }
 };
 
@@ -724,6 +757,8 @@ void monitorZMusicMidi() {
 }
 
 void invalidateZMusicPcmCache() {
+  cachedListPath = "";
+  cachedListFolder = "";
   cachedZpdPath = "";
   cachedZpdSize = 0;
 }
@@ -732,6 +767,7 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
   size_t length;
   const uint8_t* reference = zmusic_zpd_name(&length);
   String label;
+  String blockListPath;
   bool hasData = false;
   hlzd = false;
   if (reference) {
@@ -741,12 +777,29 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
     hasData = loadZpd(path);
     hlzd = hasData && zpdCache->hlzd;
     if (!hasData) {
-      Serial.printf("ZPD: cannot load %s\n", path.c_str());
-      label += " (missing)";
+      if (!SD.exists(path)) {
+        const String base = label.substring(0, label.lastIndexOf('.'));
+        const String name = findPcmList(folder, base, ".ZPL", ".CNF");
+        if (!name.isEmpty()) {
+          label = name;
+          blockListPath = pcmPath(folder, name);
+        }
+      }
+      if (blockListPath.isEmpty()) {
+        Serial.printf("ZPD: cannot load %s\n", path.c_str());
+        label += " (missing)";
+      }
     }
   }
 
   SampleImport samples(label, reference, hasData);
+  if (!blockListPath.isEmpty()) {
+    const int slash = blockListPath.lastIndexOf('/');
+    const String listFolder = slash > 0 ? blockListPath.substring(0, slash) : String("/");
+    if (!samples.readList(blockListPath, listFolder, 0, false))
+      label += samples.listError ? samples.listError : " (PCM error)";
+  }
+  samples.rememberBlockSamples();
   samples.read(nullptr, 0, folder);
   if (!reference && !samples.listLabel.isEmpty()) {
     label = samples.listLabel;

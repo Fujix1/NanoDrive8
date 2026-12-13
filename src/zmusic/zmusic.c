@@ -58,7 +58,7 @@ typedef struct {
   uint8_t damper_next;
   uint8_t levels[4];
   const uint8_t* voice;
-  bool active, key_on, suppress_key_off, sync_lfo, has_voice;
+  bool active, key_on, suppress_key_off, sync_lfo, has_voice, fm_pitch_active;
   uint8_t note;
   uint8_t chord_notes[8], chord_count, chord_next, chord_delay, chord_wait;
   uint8_t midi_notes[8], midi_note_count, midi_maker, midi_device, midi_model;
@@ -80,7 +80,7 @@ typedef struct {
   int8_t slide_direction;
   uint8_t slide_fraction, slide_remainder;
   uint16_t slide_delay;
-  bool modulation_enabled, modulation_hold, am_enabled, am_hold;
+  bool modulation_enabled, modulation_hold, am_enabled, am_hold, reset_levels;
   uint8_t modulation_wave, am_wave, am_mask;
   uint16_t modulation_delay, modulation_wait, modulation_speed;
   uint16_t am_delay, am_wait, am_speed;
@@ -121,7 +121,7 @@ static const uint8_t default_voice[VOICE_SIZE] = {
     15, 7, 0, 5, 10, 0, 2, 1, 0, 0, 1,
 };  // Z-MUSIC v2.08 neiro_ (既定音色)
 
-static const uint8_t operator_offset[] = {0, 16, 8, 24};
+static const uint8_t slot_operator[] = {0, 2, 1, 3};
 static const uint8_t carriers[] = {8, 8, 8, 8, 10, 14, 14, 15};
 static const uint8_t key_codes[] = {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14};
 
@@ -169,7 +169,13 @@ static bool is_pcm_channel(unsigned channel) {
 bool zmusic_has_zmd_header(const uint8_t* data, size_t size) {
   static const uint8_t id[] = {0x10, 'Z', 'm', 'u', 'S', 'i', 'C'};
   return data && size >= sizeof(id) + 1 && memcmp(data, id, sizeof(id)) == 0 &&
-         (data[sizeof(id)] == 0x11 || (data[sizeof(id)] & 0xf0) == 0x20);
+         (data[sizeof(id)] == 0x10 || data[sizeof(id)] == 0x11 ||
+          data[sizeof(id)] == 0x15 || (data[sizeof(id)] & 0xf0) == 0x20);
+}
+
+static size_t common_voice_size(const Reader* reader, uint8_t command) {
+  // 旧識別値 $10 の $1b は PAN まで。LFO の7項目は後の形式で追加された。
+  return command == 0x1b && reader->data[7] == 0x10 ? 48 : VOICE_SIZE;
 }
 
 static const uint8_t* take(Reader* reader, size_t count) {
@@ -341,7 +347,8 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         return (reader->cursor % 2 == 0) || take(reader, 1);
       case 0x04:
       case 0x1b: {
-        args = take(reader, 1 + VOICE_SIZE);
+        const size_t voice_size = common_voice_size(reader, *command);
+        args = take(reader, 1 + voice_size);
         if (!args || args[0] == 0 || args[0] > MAX_VOICES) return false;
         *has_voices = true;
         uint8_t* voice = voices[args[0] - 1];
@@ -351,7 +358,8 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         } else {
           voice[0] = (params[45] & 7) << 3 | (params[44] & 7);
           voice[1] = params[46];
-          memcpy(voice + 2, params + 48, 7);
+          if (voice_size == VOICE_SIZE) memcpy(voice + 2, params + 48, 7);
+          else memset(voice + 2, 0, 7);
           voice[9] = params[47];
           memcpy(voice + 11, params, 44);
         }
@@ -491,7 +499,7 @@ static bool next_common_reference(const uint8_t* data, size_t length, size_t* cu
         }
         break;
       }
-      case 0x04: case 0x1b: if (!take(&reader, 1 + VOICE_SIZE)) return false; break;
+      case 0x04: case 0x1b: if (!take(&reader, 1 + common_voice_size(&reader, command))) return false; break;
       case 0x05: if (!take(&reader, 2)) return false; break;
       case 0x15: if (!take(&reader, 1)) return false; break;
       case 0x42: if (!take(&reader, 5)) return false; break;
@@ -995,17 +1003,17 @@ static void write_channel_levels(const Track* track, uint8_t channel, uint8_t ma
   if (track->fade_direction) {
     attenuation = 127 - ((127 - attenuation) * track->fade_gain >> 7);
   }
-  for (unsigned op = 0; op < 4; ++op) {
+  for (unsigned slot = 0; slot < 4; ++slot) {
+    const unsigned op = slot_operator[slot];
     const unsigned bit = 1u << op;
     if (!(mask & bit)) continue;
     int level = track->levels[op];
     if (carrier_mask & bit) {
-      level += attenuation;
-      if (track->am_mask & bit) level += track->am_level;
+      level += clamp(attenuation - ((track->am_mask & bit) ? track->am_level : 0), 0, 127);
     } else if (track->am_mask & bit) {
       level -= track->am_level;
     }
-    output.write_opm(0x60 + operator_offset[op] + channel, clamp(level, 0, 127));
+    output.write_opm(0x60 + 8 * slot + channel, clamp(level, 0, 127));
   }
 }
 
@@ -1022,20 +1030,36 @@ static void write_volume(const Track* track) {
   write_volume_mask(track, 0x0f);
 }
 
-static void write_voice(Track* track, uint8_t channel) {
+static void write_voice(Track* track, uint8_t channel, bool set_lfo) {
   const uint8_t* voice = track->voice;
   voice_owner[channel] = track;
+  // 原版の init_rr。前の音のリリース中に新しい音色の TL が効くのを防ぐ。
+  for (unsigned slot = 0; slot < 32; slot += 8)
+    output.write_opm(0xe0 + slot + channel, 0xff);
   output.write_opm(0x20 + channel, (track->pan << 6) | track->feedback_algorithm);
-  for (unsigned op = 0; op < 4; ++op) {
-    const uint8_t* p = voice + 11 + op * 11;
-    const uint8_t slot = operator_offset[op] + channel;
-    output.write_opm(0x40 + slot, ((p[8] & 7) << 4) | (p[7] & 15));
-    output.write_opm(0x80 + slot, ((p[6] & 3) << 6) | (p[0] & 31));
-    output.write_opm(0xa0 + slot, ((p[10] & 1) << 7) | (p[1] & 31));
-    output.write_opm(0xc0 + slot, ((p[9] & 3) << 6) | (p[2] & 31));
-    output.write_opm(0xe0 + slot, ((p[4] & 15) << 4) | (p[3] & 15));
+  if (set_lfo) {
+    output.write_opm(0x38 + channel, ((voice[7] & 7) << 4) | (voice[8] & 3));
+    output.write_opm(0x18, voice[4]);
+    output.write_opm(0x19, (voice[5] & 127) | 0x80);
+    output.write_opm(0x19, voice[6] & 127);
+    output.write_opm(0x1b, voice[2] & 3);
   }
-  write_channel_levels(track, channel, 0x0f);
+  // OP_parameters ????????? OP1, OP3, OP2, OP4 ??????
+  uint8_t params[5][4];
+  for (unsigned slot = 0; slot < 4; ++slot) {
+    const uint8_t* p = voice + 11 + slot_operator[slot] * 11;
+    params[0][slot] = ((p[8] & 7) << 4) | (p[7] & 15);
+    params[1][slot] = ((p[6] & 3) << 6) | (p[0] & 31);
+    params[2][slot] = ((p[10] & 1) << 7) | (p[1] & 31);
+    params[3][slot] = ((p[9] & 3) << 6) | (p[2] & 31);
+    params[4][slot] = ((p[4] & 15) << 4) | (p[3] & 15);
+  }
+  static const uint8_t bases[] = {0x40, 0x80, 0xa0, 0xc0, 0xe0};
+  for (unsigned group = 0; group < 5; ++group) {
+    for (unsigned slot = 0; slot < 4; ++slot)
+      output.write_opm(bases[group] + 8 * slot + channel, params[group][slot]);
+    if (group == 0) write_channel_levels(track, channel, 0x0f);
+  }
 }
 
 static void load_voice(Track* track, const uint8_t* voice, bool copy_pan_and_lfo) {
@@ -1047,16 +1071,11 @@ static void load_voice(Track* track, const uint8_t* voice, bool copy_pan_and_lfo
   if (copy_pan_and_lfo) {
     track->pan = voice[9] & 3;
     track->sync_lfo = voice[3] != 0;
-    output.write_opm(0x18, voice[4]);
-    output.write_opm(0x19, (voice[5] & 127) | 0x80);
-    output.write_opm(0x19, voice[6] & 127);
-    output.write_opm(0x38 + track->channel, ((voice[7] & 7) << 4) | (voice[8] & 3));
-    output.write_opm(0x1b, voice[2] & 3);
   }
   for (unsigned op = 0; op < 4; ++op) {
     track->levels[op] = voice[11 + op * 11 + 5] & 127;
   }
-  write_voice(track, track->channel);
+  write_voice(track, track->channel, copy_pan_and_lfo);
 }
 
 static void release_channel(Track* track, uint8_t channel) {
@@ -1111,8 +1130,12 @@ static void set_attenuation(Track* track, uint8_t attenuation) {
     write_midi_volume(track);
   } else if (is_pcm_channel(track->channel)) {
     if (track->gate) update_pcm_volume(track);
-  } else if (track->has_voice && !track->zero_length_chord) {
-    write_volume(track);
+  } else if (!track->has_voice && !voice_owner[track->channel]) {
+    // ???????????? do_volume ? OP4 ???????
+    output.write_opm(0x78 + track->channel, attenuation);
+  } else if (track->has_voice && !track->zero_length_chord &&
+             !(track->am_enabled && track->fm_pitch_active)) {
+    write_volume_mask(track, carriers[track->feedback_algorithm & 7]);
   }
 }
 
@@ -1192,8 +1215,12 @@ static void key_off(Track* track) {
 
 static void write_channel_pitch(const Track* track, uint8_t channel, unsigned key, int offset) {
   // ZMDのノート15がYM2151のKC=0。原版と同じ4MHz補正をKFに加える。
-  const int pitch = clamp(((int)key - 15) * 64 + 5 + track->detune + offset, 0, 96 * 64 - 1);
-  const unsigned note = pitch / 64;
+  const int pitch = clamp((int)key * 64 + 5 + track->detune + offset, 0, 128 * 64 - 1);
+  int note = pitch / 64;
+  // 原版の key_code_tbl は範囲外の音名も両端のオクターブに割り当てる。
+  while (note < 15) note += 12;
+  while (note > 110) note -= 12;
+  note -= 15;
   output.write_opm(0x30 + channel, (pitch & 63) << 2);
   output.write_opm(0x28 + channel, (note / 12) * 16 + key_codes[note % 12]);
 }
@@ -1350,7 +1377,7 @@ static void start_held_note(Track* track, uint8_t note, bool tied, bool steal) {
   }
   if (!track->has_voice) load_voice(track, voices[0], false);
   if (key_owner[channel]) release_channel(key_owner[channel], channel);
-  if (voice_owner[channel] != track) write_voice(track, channel);
+  if (voice_owner[channel] != track) write_voice(track, channel, false);
   else write_channel_levels(track, channel, 0x0f);
   write_channel_pitch(track, channel, note, track->slide_pitch);
   output.write_opm(0x08, channel | (track->operators << 3));
@@ -1474,7 +1501,7 @@ static void start_note(Track* track, uint8_t note, bool tied) {
     tied = false;
   }
   if (!track->has_voice) load_voice(track, voices[0], false);
-  else if (voice_owner[track->channel] != track) write_voice(track, track->channel);
+  else if (voice_owner[track->channel] != track) write_voice(track, track->channel, false);
   release_chord(track);
   if (!tied) {
     if (!track->suppress_key_off) key_off(track);
@@ -1485,7 +1512,10 @@ static void start_note(Track* track, uint8_t note, bool tied) {
     if (!track->am_hold) {
       track->am_phase = 0;
       track->am_wait = track->am_delay;
-      if (track->am_level) {
+      if (track->am_enabled && !track->am_sequence.data && track->am_wave < FIRST_USER_WAVE) {
+        set_am_depth(track, (uint8_t)track->am_depth);
+        track->am_level = track->am_wait ? 0 : track->am_sequence.level;
+      } else if (track->am_level) {
         track->am_level = 0;
         write_volume_mask(track, track->am_mask);
       }
@@ -1524,10 +1554,21 @@ static void start_note(Track* track, uint8_t note, bool tied) {
     apply_aftertouch(track);
   }
   track->note = note;
+  track->fm_pitch_active = true;
   const int initial_modulation = track->modulation_enabled && track->pitch_sequence.data &&
                                  track->modulation_wave < FIRST_USER_WAVE ?
                                  track->pitch_sequence.level : 0;
   write_pitch(track, initial_modulation);
+  if (!tied && track->am_enabled && !track->am_hold &&
+      !track->am_sequence.data && track->am_wave < FIRST_USER_WAVE) {
+    write_volume_mask(track, track->am_wait ? 0x0f : track->am_mask);
+    track->reset_levels = false;
+  }
+  // ??? p_vset_flg?AM?????TL???????????????
+  if (track->reset_levels) {
+    write_volume(track);
+    track->reset_levels = false;
+  }
   if (!tied || !track->key_on) {
     output.write_opm(0x08, track->channel | (track->operators << 3));
     if (track->sync_lfo) {
@@ -1550,7 +1591,7 @@ static void start_chord_voice(Track* track) {
   }
   const uint8_t channel = track->channel + index;
   if (key_owner[channel]) release_channel(key_owner[channel], channel);
-  write_voice(track, channel);
+  write_voice(track, channel, false);
   write_channel_pitch(track, channel, key, 0);
   output.write_opm(0x08, channel | (track->operators << 3));
   if (output.set_note) output.set_note(channel, key);
@@ -1651,6 +1692,16 @@ static void update_pitch_effects(Track* track) {
                                   track->modulation_speed);
       if (track->modulation_depth < 0) modulation = -modulation;
       changed = true;
+    } else if ((track->modulation_wave == 1 || track->modulation_wave == 2) &&
+               !is_midi_channel(track->channel)) {
+      // calc_pmd / pmod_sankaku は折り返しごとに端数をリセットする。
+      if (!track->modulation_phase) {
+        track->pitch_sequence.level = 0;
+        set_pitch_sequence_depth(track, track->modulation_depth, false);
+        track->modulation_phase = 1;
+      }
+      modulation = advance_pitch_sequence(track);
+      changed = true;
     } else {
       const int speed = track->modulation_speed;
       const int period = 4 * speed;
@@ -1684,7 +1735,7 @@ static int advance_am_sequence(Track* track) {
   }
   const unsigned index = sequence->index;
   const unsigned period = am_period(track);
-  if ((new_interval || sequence->chain) && index < 8 && (sequence->data[0] & (1u << index))) {
+  if (sequence->data && (new_interval || sequence->chain) && index < 8 && (sequence->data[0] & (1u << index))) {
     const unsigned next = sequence->data[index + 1];
     bool ready = sequence->wave_ticks == (track->am_wave == 3 ? 0 : period);
     if (track->am_wave == 1 || track->am_wave == 2)
@@ -1734,7 +1785,8 @@ static void update_amplitude_modulation(Track* track) {
     return;
   }
   int level;
-  if (track->am_sequence.data && !track->am_sequence.pending) {
+  if ((!midi && !track->am_sequence.data && track->am_wave < FIRST_USER_WAVE) ||
+      (track->am_sequence.data && !track->am_sequence.pending)) {
     level = advance_am_sequence(track);
   } else if (track->am_wave >= FIRST_USER_WAVE) {
     const int sample = waveform_value(track->am_wave, &track->am_phase, track->am_speed);
@@ -1755,7 +1807,7 @@ static void update_amplitude_modulation(Track* track) {
     const int start = track->am_depth < 0 ? track->am_depth : 0;
     level = start - track->am_depth * fraction / scale;
   }
-  if (level != track->am_level) {
+  if (!midi || level != track->am_level) {
     track->am_level = level;
     if (midi) write_midi_arcc(track, clamp(track->midi_arcc_base + level, 0, 127));
     else write_volume_mask(track, track->am_mask);
@@ -1931,15 +1983,11 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       }
       return true;
     }
-    if (command == 0xfe && (args[0] & 0x80)) return true;
-    if (command == 0x80 && gate == 0xff) return true;  // タイの付いた休符。
-    if (command == 0x80) {
-      track->gate = 0;
-      if (!track->suppress_key_off && !track->damper) key_off(track);
-    } else {
-      if (command != 0xe0) start_bend(track);
-      start_note(track, note, track->key_on && tied);
-    }
+    // 原版の do_rest / w_step_key と同様、タイで残った FM 音は
+    // 休符のゲート時間が尽きた時点で advance_track がキーオフする。
+    if (note >= 0x80) return true;
+    if (command != 0xe0) start_bend(track);
+    start_note(track, note, track->key_on && tied);
     return true;
   }
 
@@ -2009,7 +2057,6 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         if (args[2] < 128) track->midi_arcc_base = args[2];
       } else if (args[0] != 0xff) {
         track->am_mask = args[0] & 0x0f;
-        if (track->has_voice) write_volume(track);
       }
       return true;
     case 0x9c:
@@ -2050,6 +2097,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         track->midi_tie_pitch = 0;
         track->midi_modulation = 0;
         track->channel = channel;
+        track->fm_pitch_active = false;
         for (unsigned i = 0; i < track_count; ++i) {
           if (tracks[i].channel != channel) continue;
           track->attenuation = tracks[i].attenuation;
@@ -2250,7 +2298,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         track->am_level = 0;
         if (midi && track->midi_arcc_reset < 128)
           write_midi_arcc(track, track->midi_arcc_reset);
-        if (track->has_voice) write_volume_mask(track, track->am_mask);
+        if (track->channel < FM_CHANNELS) track->reset_levels = true;
       }
       return true;
     case 0xbd:
@@ -2579,6 +2627,17 @@ static void advance_track(Track* track, uint16_t* midi_fade_channels) {
   const bool midi = is_midi_channel(track->channel);
   if (track->gate && --track->gate == 0 && !track->suppress_key_off && (!track->damper || midi))
     key_off(track);
+  // int_play_ope はキーオフ後もリリース音を変調し、次の音符の直前まで進める。
+  const bool fm = track->channel < FM_CHANNELS && track->fm_pitch_active &&
+                  voice_owner[track->channel] == track && !track->damper;
+  // port_ope も次の音符を読む前に最終ステップまで進める。
+  const bool fmPitch = fm && (track->slide_direction ||
+      (track->modulation_enabled && !track->pitch_sequence.data &&
+       (track->modulation_wave == 1 || track->modulation_wave == 2)));
+  const bool fmAm = fm && track->am_enabled && !track->am_sequence.data &&
+                    track->am_wave < FIRST_USER_WAVE;
+  if (fmAm) update_amplitude_modulation(track);
+  if (fmPitch) update_pitch_effects(track);
   if (track->step && --track->step) {
     if (track->chord_next < track->chord_count && --track->chord_wait == 0) {
       start_chord_voice(track);
@@ -2586,8 +2645,8 @@ static void advance_track(Track* track, uint16_t* midi_fade_channels) {
     }
     if (track->key_on && (midi ||
         (track->channel < FM_CHANNELS && key_owner[track->channel] == track))) {
-      update_pitch_effects(track);
-      update_amplitude_modulation(track);
+      if (!fmPitch) update_pitch_effects(track);
+      if (!fmAm) update_amplitude_modulation(track);
     }
     if (track->key_on && track->aftertouch_enabled && track->aftertouch_index < 8 &&
         track->aftertouch_wait && --track->aftertouch_wait == 0) {

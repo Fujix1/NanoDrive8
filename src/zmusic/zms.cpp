@@ -84,7 +84,9 @@ struct Input {
     spaces(sameLine);
     Input next = *this;
     negative = next.consume('-');
-    if (!negative) next.consume('+');
+    // get_num は負号の後でも skip_plus2、skip_spc2 の順で読み進める。
+    while (next.peek() == '+') ++next.p;
+    next.spaces(true);
     const int radix = next.consume('$') ? 16 : next.consume('%') ? 2 : 10;
     value = 0;
     bool found = false;
@@ -213,7 +215,7 @@ struct Track {
       : out(&dest), whole(wholeTicks), adpcm(isAdpcm(channel)), midi(isMidi(channel)), trackNumbers(numbers),
         length(wholeTicks / 4) {}
 
-  int duration(Input& in, int defaultTicks) {
+  int duration(Input& in, int defaultTicks, bool* tieBeforeExtension = nullptr) {
     in.spaces(true);
     const bool absolute = in.consume('*');
     const int value = in.number(true);
@@ -221,14 +223,23 @@ struct Track {
     if (value != kMissing && !inRange(value, absolute ? 0 : 1, absolute ? 65534 : whole))
       return kMissing;
     const int ticks = value == kMissing ? defaultTicks : absolute ? value : whole / value;
-    return durationSuffix(in, ticks, defaultTicks);
+    return durationSuffix(in, ticks, defaultTicks, tieBeforeExtension);
   }
 
-  int durationSuffix(Input& in, int ticks, int defaultTicks) {
+  int durationSuffix(Input& in, int ticks, int defaultTicks, bool* tieBeforeExtension = nullptr) {
     int fraction = ticks;
     // 原版と同じく改行前までを音長として扱う。
     in.spaces(true);
     for (;;) {
+      // 音符の &^ は延長後にタイを付ける。通常の & は token で処理する。
+      if (tieBeforeExtension && in.peek() == '&') {
+        Input next = in;
+        ++next.p;
+        next.spaces(true);
+        if (next.peek() != '^') break;
+        *tieBeforeExtension = true;
+        in = next;
+      }
       if (in.consume('.')) {
         fraction /= 2;
       } else if (in.consume('^')) {
@@ -305,7 +316,7 @@ struct Track {
     }
     int level = velocityCount ? velocities[velocityCount - 1] : velocityLevel;
     velocityCount = velocityIndex = 0;
-    do {
+    for (;;) {
       in.spaces();
       const bool relative = in.peek() == '+' || in.peek() == '-';
       if (in.peek() != ',') {
@@ -319,7 +330,8 @@ struct Track {
       if (velocityCount == sizeof(velocities)) return false;
       velocities[velocityCount++] = level;
       in.spaces();
-    } while (in.consume(','));
+      in.consume(',');
+    }
     if (!velocityCount) return false;
     velocityEnabled = velocityCount > 1;
     if (!velocityEnabled) {
@@ -360,19 +372,21 @@ struct Track {
     const bool rest = code >= 0x80;
     const bool wait = code == 0xd0;
     if (code < 0) return false;
-    const int ticks = inTuplet ? nextTupletStep() : duration(in, length);
+    bool tieBeforeExtension = false;
+    const int ticks = inTuplet ? nextTupletStep() :
+                      duration(in, length, rest ? nullptr : &tieBeforeExtension);
     NoteModifiers modifiers;
     if (ticks < 0 || (!wait && !readNoteModifiers(in, modifiers))) return false;
     applyNoteVelocity(modifiers, rest);
     if (ticks == 0) {
       in.spaces(true);
-      const bool tied = in.consume('&');
+      const bool tied = in.consume('&') || tieBeforeExtension;
       out->bytes({tied ? 0xcdu : 0xadu, static_cast<unsigned>(code)});
       lastGate = 0;
       return !out->full;
     }
     // 原版は連符の音長を割り振る前に、絶対音長1の音符をタイにする。
-    const bool tied = !rest && (inTuplet ? length : ticks) == 1;
+    const bool tied = tieBeforeExtension || (!rest && (inTuplet ? length : ticks) == 1);
     const int on = wait ? 0 : tied ? 0xff : modifiers.gate ? modifiers.gate : defaultGate(ticks);
     wideGate = ticks > 254 || (!tied && on > 254);
     if (wideGate) {
@@ -442,17 +456,17 @@ struct Track {
       in.spaces();
     }
     if (!in.consume(')') || !innerLength) return false;
-    in.spaces();
+    in.spaces(true);
     // 括弧内は音符と同じ音長表記。括弧の後ろは * の有無にかかわらず絶対tick数。
     const bool hasStepPrefix = in.consume('*');
-    const int explicitStep = in.number();
+    const int explicitStep = in.number(true);
     if ((hasStepPrefix && explicitStep == kMissing) || (inTuplet && explicitStep != kMissing))
       return false;
     const int originalStep = explicitStep == kMissing ? innerLength : explicitStep;
     if (in.consume(',')) {
-      in.spaces();
+      in.spaces(true);
       in.consume('*');
-      portamentoDelay = in.number();
+      portamentoDelay = in.number(true);
     }
     if (!inRange(originalStep, 1, 32767) || !inRange(portamentoDelay, 0, originalStep - 1))
       return false;
@@ -522,10 +536,10 @@ struct Track {
     }
     if (!in.consume('\'') || !count) return false;
     octave = savedOctave;
-    in.spaces();
+    in.spaces(true);
     if (!inTuplet) {
       const bool hasStepPrefix = in.consume('*');
-      const int absolute = in.number();
+      const int absolute = in.number(true);
       if (hasStepPrefix && absolute == kMissing) return false;
       if (absolute != kMissing) step = absolute;
     }
@@ -957,13 +971,8 @@ struct Track {
       const int n = in.number();
       if (!inRange(n, extended || absolute ? 0 : 1, extended || absolute ? 65534 : whole))
         return false;
-      // 行頭のディレクティブを付点として読まない。
-      Input lineEnd = in;
-      lineEnd.line();
-      Input suffix = {in.p, lineEnd.p};
-      const int ticks = durationSuffix(suffix, extended || absolute ? n : whole / n, length);
+      const int ticks = durationSuffix(in, extended || absolute ? n : whole / n, length);
       if (ticks < 0) return false;
-      in.p = suffix.p;
       length = ticks;
       return true;
     }
@@ -1209,7 +1218,8 @@ struct Track {
   }
 
   bool tuplet(Input& in) {
-    if (inTuplet) return false;
+    // 最初の音符より前の重複した { は、設定命令を保ったまま連符の開始位置を更新する。
+    if (inTuplet) return tupletNotes == 0;
     const uint8_t* start = in.p;
     while (!in.done() && in.peek() != '}') {
       if (in.peek() == '/')
@@ -1337,10 +1347,10 @@ struct Compiler {
     const int c = upper(in.peek());
     if (in.done()) return 0;
     ++in.p;
-    if (c == 'B') {
-      in.number();
+    if (c == 'B' || c == 'O') {
+      in.number(false, INT32_MAX);
       in.spaces();
-      return in.peek() == ')' ? c : 0;  // (bc) などはポルタメント。
+      return in.peek() == ')' ? c : 0;  // 継続行の (bc) や (o4ga) はポルタメント。
     }
     if (c == 'A') {
       in.spaces();
@@ -1361,7 +1371,7 @@ struct Compiler {
       } while (in.consume(','));
       return in.peek() == ')' ? c : 0;
     }
-    return strchr("IMOPQRSTUVXZ@", c) ? c : 0;
+    return strchr("IMPQRSTUVXZ@", c) ? c : 0;
   }
 
   bool commonMidiData(Input& in, bool exclusive, bool emit) {
@@ -1832,6 +1842,7 @@ struct Compiler {
     Output payload(data, sizeof(data));
     if (command == Sc55Print || command == Mt32Print || command == U220Print) {
       in.separators();
+      if (in.consume('=')) in.separators();
       const bool braced = command == U220Print && in.consume('{');
       const uint8_t* name;
       size_t size;
@@ -1907,7 +1918,7 @@ struct Compiler {
         case Mt32PartSetup: put(0x10); put(0); put(0x0d); break;
         default: break;
       }
-      unsigned values[16];
+      unsigned values[16] = {};
       unsigned size = 0;
       in.separators();
       while (!in.consume('}')) {
@@ -1932,7 +1943,11 @@ struct Compiler {
         in.separators();
       }
       if (type == Sc55Reserve) {
-        if (size != 16) return false;
+        // sc55_p_rsv は短い指定でもパート10を先頭に16バイト送る。
+        if (!size) {
+          if (emit && !writer.full) writer.pos = lengthOffset - 1;
+          return !writer.full;
+        }
         put(values[9]);
         for (unsigned i = 0; i < 16; ++i) if (i != 9) put(values[i]);
       }
@@ -2106,7 +2121,7 @@ struct Compiler {
     return true;
   }
 
-  bool voice(Input& args, int kind, bool braced = false, bool emit = true) {
+  bool voice(Input& args, int kind, bool braced, bool emit) {
     const int index = args.number();
     if (!inRange(index, 1, 200)) return false;
     args.separators();
@@ -2122,13 +2137,21 @@ struct Compiler {
     }
     unsigned count = 0;
     args.separators();
-    while (!args.done() && (!braced || args.peek() != '}') && count < sizeof(params)) {
+    const int closing = braced ? '}' : ')';
+    while (!args.done() && args.peek() != closing && count < sizeof(params)) {
+      if (args.peek() == '*') {
+        args.line();
+        args.separators();
+        continue;
+      }
       const int value = args.number();
       if (!inRange(value, -128, 255)) return false;
       params[count++] = value;
       args.separators();
     }
-    if ((braced ? !args.consume('}') : !args.done()) || count < (kind == '@' ? 46u : 55u)) return false;
+    // t_vset は55個のパラメーターを読み終えた時点でも音色を確定する。
+    if (count < (kind == '@' ? 46u : 55u)) return false;
+    if (!args.consume(closing) && (count < sizeof(params) || braced || digit(args.peek()))) return false;
     if (!emit) return true;
     hasVoices = true;
     writer.bytes({kind == '@' ? 0x1bu : 0x04u, static_cast<unsigned>(index)});
@@ -2181,7 +2204,6 @@ struct Compiler {
       if (type == 'S') hasSetup = true;
       return true;
     }
-    if (type == '@' || type == 'V') return voice(args, type);
     if (type == 'X') return commonMidiData(args, false, true) && args.done();
     int value = args.number(false, type == 'O' || type == 'B' ? INT32_MAX : UINT16_MAX);
     args.spaces();
@@ -2207,6 +2229,26 @@ struct Compiler {
       return true;
     }
     return false;
+  }
+
+  bool readMmlLine(Input& in, int trackId, Track& track, const bool* selected) {
+    const uint8_t* start = in.p;
+    in.line();
+    Input mml = {start, in.p};
+    mml.spaces();
+    // mml_conv は改行やコメントで共通コマンドの読み取り側に戻る。
+    if (mml.done() || mml.peek() >= 128) return true;
+    if (trackId < 0) {
+      for (int i = 0; i < kTrackCount; ++i) hasMml[i] |= selected[i];
+    } else if (selected[trackId]) {
+      track.fmMasterVolume = fmMasterVolume;
+      for (; !mml.done() && mml.peek() < 128; mml.spaces()) {
+        const uint8_t* token = mml.p;
+        if (!track.token(mml)) return fail(token, "invalid or unsupported MML command");
+        if (writer.full) return fail(token, "ZMD2 output exceeds capacity");
+      }
+    }
+    return true;
   }
 
   bool scan(int trackId) {
@@ -2236,6 +2278,10 @@ struct Compiler {
         ++in.p;
         in.spaces();
         ++in.p;
+        if (type == 'V' || type == '@') {
+          if (!voice(in, type, false, commonPass)) return fail(start, "invalid FM voice");
+          continue;
+        }
         if (type == 'P') {
           // 原版の t_play は引数を読む前に改行や EOF に達しても全トラックを再生する。
           Input tail = in;
@@ -2269,6 +2315,8 @@ struct Compiler {
             selected[number - 1] = true;
             args.separators();
           } while (!args.done());
+          // 原版の t_trk はトラック指定に続く同じ行の入力を mml_conv に渡す。
+          if (!readMmlLine(in, trackId, track, selected)) return false;
         } else if (commonPass) {
           if (!common(args, type)) return fail(start, "invalid ZMS command");
         } else if (type == 'B' || type == 'D' || type == 'U' || type == 'Z') {
@@ -2278,23 +2326,8 @@ struct Compiler {
           if (type == 'U') track.relativeVolumeIsVelocity = value != kMissing && value != 0;
           if (type == 'Z') track.whole = value == kMissing ? kWholeNoteTicks : value;
         }
-      } else if (commonPass) {
-        for (int i = 0; i < kTrackCount; ++i) hasMml[i] |= selected[i];
-        // Skip an entire MML portamento group during the common pass.
-        if (in.consume('(')) {
-          while (!in.done() && !in.consume(')')) ++in.p;
-        } else {
-          ++in.p;
-        }
-      } else if (selected[trackId]) {
-        track.fmMasterVolume = fmMasterVolume;
-        if (!track.token(in)) return fail(start, "invalid or unsupported MML command");
-      } else {
-        if (in.consume('(')) {
-          while (!in.done() && !in.consume(')')) ++in.p;
-        } else {
-          ++in.p;
-        }
+      } else if (!readMmlLine(in, trackId, track, selected)) {
+        return false;
       }
       if (writer.full) return fail(start, "ZMD2 output exceeds capacity");
     }
