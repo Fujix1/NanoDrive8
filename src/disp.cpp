@@ -1318,9 +1318,9 @@ void PlayerWindow::init() {
 
 static constexpr int kPlayerFooterY = 267;
 static constexpr int kPlayerFooterHeight = LCD_H - kPlayerFooterY;
-static constexpr int kPlayerFooterChip1Y = kPlayerFooterY + 4;
-static constexpr int kPlayerFooterChip2Y = kPlayerFooterY + 21;
-static constexpr int kPlayerFooterChip3Y = kPlayerFooterY + 38;
+static constexpr int kPlayerFooterChip1Y = kPlayerFooterY + 3;
+static constexpr int kPlayerFooterChip2Y = kPlayerFooterY + 20;
+static constexpr int kPlayerFooterChip3Y = kPlayerFooterY + 37;
 
 static const char* shownMidiConnection = "";
 
@@ -2451,7 +2451,17 @@ void VisualWindow::update() {
     } else if (ND::fileFormat == FileFormat::VGM || ND::fileFormat == FileFormat::VGZ ||
                ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) {
       for (int ch = 0; ch < 8; ++ch) {
-        const u8_t pan = FM.visualPitch[ch].load(std::memory_order_relaxed) >> 24;
+        const uint32_t pitch = FM.visualPitch[ch].load(std::memory_order_relaxed);
+        const u8_t pan = pitch >> 24;
+        // ZMDのB5直接書き込みではノート通知がないため、発音中のKC/KFから補う。
+        NoteInfo& key = keySnapshot[YM2151][ch];
+        if (isZMusic && key.octave == 0 && key.note == 0 && (pitch & 0x000f0000u)) {
+          const int kc = pitch & 0x7f;
+          const int kf = (pitch >> 10) & 63;
+          // KCは4コードごとに3半音。4MHz用の補正を戻し、最寄りの半音に丸める。
+          const int n = 15 + (kc / 4) * 3 + (kc % 4) + (kf - 5 + 32) / 64;
+          key = {n / 12 - 1, n % 12};
+        }
         panSnapshot[ch] = getYm2151DisplayPan(pan);
       }
     }

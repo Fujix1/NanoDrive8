@@ -896,5 +896,6 @@ void processZMusic() {
   if (nju72342.fadeOutStatus == FADEOUT_BEFORE &&
       zmusic_reached_loop_count(ndConfig.get(CFG_NUM_LOOP))) {
     nju72342.startFadeout();
+    if (midiStreaming) otg_fade_midi_stream(ndConfig.get(CFG_FADEOUT));
   }
 }

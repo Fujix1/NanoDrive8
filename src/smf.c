@@ -71,7 +71,24 @@ typedef struct {
   size_t length;
 } SmfTitle;
 
-static bool readMeta(smf_player_t* player, smf_track_t* track, SmfTitle* title) {
+typedef enum { NO_MARK, LOOP_START, LOOP_END } LoopMark;
+
+static LoopMark loopMark(const uint8_t* text, uint32_t length) {
+  char name[10];
+  size_t n = 0;
+  for (uint32_t i = 0; i < length; ++i) {
+    uint8_t c = text[i];
+    if (c == ' ' || c == '_' || c == '-' || c == 0) continue;
+    if (n == sizeof(name) - 1) return NO_MARK;
+    name[n++] = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+  }
+  name[n] = 0;
+  if (!strcmp(name, "loopstart")) return LOOP_START;
+  if (!strcmp(name, "loopend")) return LOOP_END;
+  return NO_MARK;
+}
+
+static bool readMeta(smf_player_t* player, smf_track_t* track, SmfTitle* title, LoopMark* mark) {
   if (track->cursor == track->end) return false;
   const uint8_t type = *track->cursor++;
   uint32_t length;
@@ -91,6 +108,7 @@ static bool readMeta(smf_player_t* player, smf_track_t* track, SmfTitle* title) 
     while (end > text && end[-1] <= 0x20) --end;
     if (text < end) *title = (SmfTitle){.text = text, .length = end - text};
   }
+  if (type == 0x06 || type == 0x01) *mark = loopMark(track->cursor, length);
   if (type == 0x51) {
     if (length != 3) return false;
     player->tempo = ((uint32_t)track->cursor[0] << 16) | readBe16(track->cursor + 1);
@@ -169,7 +187,8 @@ static void emitSystemPacket(smf_player_t* player, smf_event_t* event) {
   }
 }
 
-static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle* title) {
+static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle* title,
+                              smf_loop_t* loop) {
   while (true) {
     if (player->systemExclusive || player->systemCursor != player->systemEnd) {
       emitSystemPacket(player, event);
@@ -182,6 +201,7 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
       if (track->cursor != NULL && (next == NULL || track->tick < next->tick)) next = track;
     }
     if (next == NULL) {
+      if (loop) loop->valid = false;  // No matching loopEnd before EOF.
       event->timeUs = player->timeUs;
       return SMF_END;
     }
@@ -192,7 +212,16 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
     if (status == 0xFF) {
       ++next->cursor;
       next->runningStatus = 0;
-      if (!readMeta(player, next, title)) return SMF_INVALID;
+      LoopMark mark = NO_MARK;
+      if (!readMeta(player, next, title, &mark)) return SMF_INVALID;
+      if (loop && mark == LOOP_START && !loop->valid) {
+        loop->start = *player;
+        loop->valid = true;
+      }
+      if (loop && mark == LOOP_END && loop->valid && player->tick > loop->start.tick) {
+        event->timeUs = player->timeUs;
+        return SMF_END;
+      }
       if (title != NULL && title->length > 0) return SMF_EVENT;
       continue;
     }
@@ -221,12 +250,17 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
       if (byte & 0x80) return SMF_INVALID;
       event->bytes[i + 1] = byte;
     }
-    return readNextTick(next) ? SMF_EVENT : SMF_INVALID;
+    if (!readNextTick(next)) return SMF_INVALID;
+    return SMF_EVENT;
   }
 }
 
 smf_result_t smf_next(smf_player_t* player, smf_event_t* event) {
-  return readEvent(player, event, NULL);
+  return readEvent(player, event, NULL, NULL);
+}
+
+smf_result_t smf_next_loop(smf_player_t* player, smf_event_t* event, smf_loop_t* loop) {
+  return readEvent(player, event, NULL, loop);
 }
 
 size_t smf_read_title(const smf_player_t* initial, const uint8_t** text) {
@@ -235,7 +269,7 @@ size_t smf_read_title(const smf_player_t* initial, const uint8_t** text) {
   scan.trackCount = 1;
   smf_event_t event;
   SmfTitle title = {0};
-  while (readEvent(&scan, &event, &title) == SMF_EVENT && title.length == 0) {
+  while (readEvent(&scan, &event, &title, NULL) == SMF_EVENT && title.length == 0) {
   }
   *text = title.text;
   return title.length;

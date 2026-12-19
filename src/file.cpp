@@ -349,10 +349,25 @@ extern "C" void otg_decode_title(const uint8_t* text, size_t length, char* dest,
   }
 
   const size_t size = validUtf8Prefix(text, std::min(length, capacity - 1));
-  for (size_t i = 0; i < size; ++i) {
-    dest[i] = text[i] < 0x20 || text[i] == 0x7F ? ' ' : static_cast<char>(text[i]);
+  size_t written = 0;
+  bool prevSpace = false;
+  for (size_t i = 0; i < size;) {
+    // MDX と同様に、半角・全角が混在する空白も先頭の1文字だけ残す。
+    const bool wideSpace = i + 2 < size && text[i] == 0xE3 &&
+                           text[i + 1] == 0x80 && text[i + 2] == 0x80;
+    const bool space = wideSpace || text[i] <= 0x20 || text[i] == 0x7F;
+    if (!space || !prevSpace) {
+      if (wideSpace) {
+        memcpy(dest + written, text + i, 3);
+        written += 3;
+      } else {
+        dest[written++] = space ? ' ' : static_cast<char>(text[i]);
+      }
+    }
+    prevSpace = space;
+    i += wideSpace ? 3 : 1;
   }
-  dest[size] = '\0';
+  dest[written] = '\0';
 }
 
 static bool beginSdCard() {
@@ -1456,6 +1471,14 @@ bool NDFile::openFile(String path) {
 
   // Stop USB output and release the SMF buffer before loading the next song.
   if (ND::currentMode == MODE_MIDI) MIDI.close();
+  if (okim6258.state.zmusicPcmActive && okim6258.state.pcmEncodedBytes) {
+    const auto& pcm = okim6258.state;
+    Serial.printf("Z-MUSIC PCM: bytes=%u underflows=%u maxEncodeUs=%u maxGapUs=%u\n",
+                  static_cast<unsigned>(pcm.pcmEncodedBytes),
+                  static_cast<unsigned>(pcm.pcmOutputUnderflows),
+                  static_cast<unsigned>(pcm.pcmEncodeMaxUs),
+                  static_cast<unsigned>(pcm.pcmMaxGapUs));
+  }
   Leds.resetBeat();
   okim6258.pausePcmProducerForLoad();
   FM.reset();
@@ -1479,6 +1502,7 @@ bool NDFile::openFile(String path) {
     case FileFormat::SMF: {
       const auto number = static_cast<u32_t>(fileTree.getFileIndexInParent(currentNode) + 1);
       const auto count = static_cast<u32_t>(currentNode->parent->fileCount);
+      otg_set_smf_loops(ndConfig.get(CFG_NUM_LOOP), ndConfig.get(CFG_FADEOUT));
       const bool outputReadyAtSelection = MIDI.status().outputReady;
       const esp_err_t result = MIDI.open(path.c_str(), number, count);
       const auto status = MIDI.status();

@@ -61,6 +61,7 @@ esp_err_t otg_open_file(const char* path);
 esp_err_t otg_open_sd_track(const char* path, uint32_t number, uint32_t count);
 esp_err_t otg_play_sd_file(const char* path);
 esp_err_t otg_play_sd_track(const char* path, uint32_t number, uint32_t count);
+void otg_set_smf_loops(uint16_t count, uint16_t fadeMs);
 void otg_play(void);
 void otg_pause(void);
 void otg_reset(void);
@@ -71,6 +72,7 @@ otg_status_t otg_get_status(void);
 // A new value is published on every change of MIDI output availability. Bit 0 is readiness.
 uint32_t otg_midi_connection(void);
 bool otg_begin_midi_stream(uint32_t connection);
+void otg_fade_midi_stream(uint16_t durationMs);
 // Prioritize Note On over selected controls on other channels within this song tick.
 void otg_set_midi_tick(bool active);
 bool otg_send_midi_bytes(const uint8_t* data, size_t size);

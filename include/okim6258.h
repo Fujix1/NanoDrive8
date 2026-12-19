@@ -19,8 +19,9 @@
 #include "util.h"
 
 #define OKIM6285_ADPCM_CACHE_SIZE 256
-// ISR間のタスク起床遅延を吸収しつつ、PCM8イベントの反映遅延を約1ms以内に抑える。
-#define OKIM6258_PCM_OUTPUT_QUEUE_SIZE 4
+// 通常は4バイト、USB MIDI併用時は8バイトまで先読みする。
+#define OKIM6258_PCM_OUTPUT_DEFAULT_DEPTH 4
+#define OKIM6258_PCM_OUTPUT_QUEUE_SIZE 8
 #define OKIM6258_VGM_OUTPUT_QUEUE_SIZE 1
 
 struct Pcm8Mode {
@@ -81,6 +82,8 @@ class OKIM6258 {
     volatile u32_t pcmOutputUnderflows;
     volatile u32_t pcmEncodedBytes;
     volatile u32_t pcmEncodeMaxUs;
+    volatile u32_t pcmLastWriteUs;
+    volatile u32_t pcmMaxGapUs;
     volatile u8_t adpcmMode;
     volatile bool pcm1ReencodeEnabled;
     volatile bool vgmReencodeEnabled;
@@ -146,6 +149,8 @@ class OKIM6258 {
     state.pcmOutputUnderflows = 0;
     state.pcmEncodedBytes = 0;
     state.pcmEncodeMaxUs = 0;
+    state.pcmLastWriteUs = 0;
+    state.pcmMaxGapUs = 0;
     state.adpcmMode = 0;
     state.pcm1ReencodeEnabled = false;
     state.vgmReencodeEnabled = false;

@@ -646,12 +646,14 @@ static void fillPcmOutputQueue() {
     return;
   }
   state.pcmProducerBusy = true;
+  const unsigned targetDepth = state.zmusicPcmActive && ND::currentMode == MODE_MIDI
+                                   ? OKIM6258_PCM_OUTPUT_QUEUE_SIZE
+                                   : OKIM6258_PCM_OUTPUT_DEFAULT_DEPTH;
   portEXIT_CRITICAL(&okim6258Mux);
 
   while (true) {
     portENTER_CRITICAL(&okim6258Mux);
-    const bool blocked =
-        state.pcmProducerPaused || state.pcmOutputCount >= OKIM6258_PCM_OUTPUT_QUEUE_SIZE;
+    const bool blocked = state.pcmProducerPaused || state.pcmOutputCount >= targetDepth;
     portEXIT_CRITICAL(&okim6258Mux);
     if (blocked) {
       break;
@@ -847,12 +849,19 @@ void IRAM_ATTR okim6258_mck_isr(void* arg) {
         okim6258.state.pcmOutputHead =
             (okim6258.state.pcmOutputHead + 1) % OKIM6258_PCM_OUTPUT_QUEUE_SIZE;
         okim6258.state.pcmOutputCount--;
-      } else {
+      } else if (!allowAdpcmWarmup) {
         okim6258.state.pcmOutputUnderflows++;
       }
       portEXIT_CRITICAL_ISR(&okim6258Mux);
       FM.setOKIM6258dataISR(data, 1);
 
+      if (zmusic && !allowAdpcmWarmup) {
+        auto& pcm = okim6258.state;
+        const u32_t now = micros();
+        const u32_t gap = now - pcm.pcmLastWriteUs;
+        if (pcm.pcmLastWriteUs && gap > pcm.pcmMaxGapUs) pcm.pcmMaxGapUs = gap;
+        pcm.pcmLastWriteUs = now;
+      }
       // 次の 1byte 生成をタスクに依頼
       if (hPCMEncode != NULL) {
         BaseType_t hpTaskWoken = pdFALSE;
@@ -869,8 +878,10 @@ void IRAM_ATTR okim6258_mck_isr(void* arg) {
 void OKIM6258::init() {
   // PCM8 エンコードタスク
   hPCMEncode = NULL;
+  // MIDI モードでは MCK 通知後の PCM 補充を優先する。
+  const UBaseType_t priority = ND::currentMode == MODE_MIDI ? 3 : 2;
   BaseType_t taskOk =
-      xTaskCreatePinnedToCore(taskPCMEncode, "pcmEncode", 4096, NULL, 2, &hPCMEncode, APP_CPU_NUM);
+      xTaskCreatePinnedToCore(taskPCMEncode, "pcmEncode", 4096, NULL, priority, &hPCMEncode, APP_CPU_NUM);
   if (taskOk != pdPASS || hPCMEncode == NULL) {
     Serial.println("ERROR: pcmEncode task create failed.");
   }
