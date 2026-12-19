@@ -87,6 +87,7 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd);
 void setZMusicMidiDelayMs(uint32_t delayMs);
 bool prepareZMusicMidi(const String& folder);
 void monitorZMusicMidi();
+bool zMusicMidiInterrupted();
 void warmupZMusicPcm();
 void invalidateZMusicPcmCache();
 void processZMusic();

@@ -29,6 +29,7 @@ bool midiSetupPending;
 uint64_t midiSetupReadyUs;
 bool midiEnding;
 bool midiWriteFailed;
+std::atomic<bool> midiInterrupted{false};
 struct ZpdCache {
   ZMusicPcmSample samples[ZMUSIC_ZPD_SAMPLES];
   uint32_t decodedOffsets[ZMUSIC_ZPD_SAMPLES];
@@ -696,6 +697,11 @@ void stopZMusic() {
   if (okim6258.state.zmusicPcmActive) nju72342.panMute();
 }
 
+void interruptMidiPlayback() {
+  stopZMusic();
+  midiInterrupted.store(true);
+}
+
 void finishSong() {
   stopZMusic();
   switch (ndConfig.get(CFG_REPEAT)) {
@@ -717,6 +723,7 @@ void finishSong() {
 }  // namespace
 
 ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
+  midiInterrupted.store(false);
   resetLocalOutput();
   firstTick = nextTick = 0;
   // The file loader has already reset USB output before replacing the song data.
@@ -751,9 +758,13 @@ bool prepareZMusicMidi(const String& folder) {
   return true;
 }
 
+bool zMusicMidiInterrupted() {
+  return midiInterrupted.load();
+}
+
 void monitorZMusicMidi() {
   // Starting or stopping USB MIDI in the middle would skip the song's initial settings.
-  if (watchMidiConnection && otg_midi_connection() != midiConnection) stopZMusic();
+  if (watchMidiConnection && otg_midi_connection() != midiConnection) interruptMidiPlayback();
 }
 
 void invalidateZMusicPcmCache() {
@@ -836,7 +847,7 @@ uint16_t zmusicTempoBpm() {
 void processZMusic() {
   if (midiWriteFailed) {
     Serial.println("Z-MUSIC MIDI: USB output interrupted.");
-    stopZMusic();
+    interruptMidiPlayback();
     return;
   }
   if (nju72342.fadeOutStatus == FADEOUT_COMPLETED) {

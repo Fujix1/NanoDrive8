@@ -1142,6 +1142,9 @@ static void dispUpdateWorker() {
           // カウントダウン中だけは点滅させず、残り秒数を常時表示する。
           const bool visible = isPlayHoldCountdownActive() || ((millis() / 500) & 1) == 0;
           visualWindow.updateHeader(sec, visible);
+        } else if ((ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) &&
+                   zMusicMidiInterrupted()) {
+          visualWindow.updateLabels();
         }
         return;
       }
@@ -2527,6 +2530,19 @@ void VisualWindow::updateLabels() {
     return;
   }
 
+  // MIDI中断時は最後の演奏表示だけを消し、曲名のスクロール位置は維持する。
+  if (disp.currentView == ViewMode::Visual && !ND::canPlay &&
+      (ND::fileFormat == FileFormat::ZMD2 || ND::fileFormat == FileFormat::ZMS2) &&
+      zMusicMidiInterrupted() && keyboardSnapshotValid[YM2151]) {
+    resetVisualHistory();
+    pushVisualSpriteToLcd(keyboardBuffer, 2, 0);
+    pushVisualSpriteToLcd(keyboardBuffer, 30, 0);
+    for (int i = 0; i < 16; ++i) {
+      drawPan(i, i < 8 ? PAN_CENTER : PAN_MUTE);
+      drawLevel(i, 0, 0);
+      drawNote(i, 0xff);
+    }
+  }
   // 再生ホールド中も Visual 画面の曲名スクロールだけは止めない。
   lblSongTitle.update();
   unlockDrawing();
