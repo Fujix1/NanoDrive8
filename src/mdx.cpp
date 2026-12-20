@@ -1352,14 +1352,21 @@ void MDXClass::processTick() {
           case 0x00 ... 0x7F: {  // 休符データ
             u16_t restLen = (u16_t)command + 1;
             tracks[i].waitTicks = restLen;
-            tracks[i].keyOffTicks = restLen;  // S001b
             tracks[i].hasTimedEvent = true;
-            // Rest cancels key-off disable and ADPCM hold (tie)
-            tracks[i].flagsB3 &= ~0x04;
-            if (i >= 8 && tracks[i].adpcmHold) {
-              int adpcmIndex = i - 8;
-              tracks[i].adpcmHold = false;
-              pcm8SetHold(adpcmIndex, false);
+            // $F7 (キーオフ無効) の直後の休符はタイとして扱い、
+            // キーオフも ADPCM ホールド解除も行わない。
+            // 長い PCM サンプルは「$F7 音符 $F7 休符 $F7 休符 ...」と
+            // 書かれるため、ここで止めると途中で切れてしまう。
+            if (tracks[i].flagsB3 & 0x04) {
+              tracks[i].keyOffTicks = 0;
+              tracks[i].flagsB3 &= ~0x04;
+            } else {
+              tracks[i].keyOffTicks = restLen;  // S001b
+              if (i >= 8 && tracks[i].adpcmHold) {
+                int adpcmIndex = i - 8;
+                tracks[i].adpcmHold = false;
+                pcm8SetHold(adpcmIndex, false);
+              }
             }
             // Serial.printf("ch%d 0x%x 休符 0x%x\n", i, pos, command + 1);
             break;
