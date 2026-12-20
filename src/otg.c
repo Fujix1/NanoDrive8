@@ -89,6 +89,8 @@ typedef struct {
   bool finishSysex;
   uint8_t silenceChannel;
   uint8_t silenceStep;
+  bool displayResetRequested;
+  bool sendingDisplayReset;
   bool mt32ResetRequested;
   uint8_t mt32ResetPacket;
   int64_t mt32ReadyAt;
@@ -116,6 +118,8 @@ uint32_t otg_midi_connection(void) {
 static void setOutputReady(Midi* self, bool ready) {
   if (self->outputReady == ready) return;
   self->outputReady = ready;
+  self->displayResetRequested = ready;
+  self->sendingDisplayReset = false;
   __atomic_add_fetch(&midiConnection, 1, __ATOMIC_RELEASE);
 }
 
@@ -202,6 +206,7 @@ static esp_err_t openMidi(MidiFile* file) {
     return ESP_ERR_INVALID_RESPONSE;
   }
   midi.file = *file;
+  midi.displayResetRequested = midi.outputReady;
   midi.player = player;
   midi.event = event;
   midi.next = next;
@@ -471,11 +476,17 @@ static int packStream(Midi* self) {
 
 // A reset already on the wire must finish even if playback changes mid-transfer.
 static bool sendMt32Reset(Midi* self, int64_t now) {
-  static const uint8_t packets[4][4] = {
+  static const uint8_t reset[4][4] = {
       {0x04, 0xF0, 0x41, 0x10}, {0x04, 0x16, 0x12, 0x7F},
       {0x04, 0x00, 0x00, 0x01}, {0x05, 0xF7, 0, 0},
   };
   int bytes = 0;
+  // MT-32 DT1 Display Reset, address 20 01 00, data 00, checksum 5F.
+  static const uint8_t display[4][4] = {
+      {0x04, 0xF0, 0x41, 0x10}, {0x04, 0x16, 0x12, 0x20},
+      {0x04, 0x01, 0x00, 0x00}, {0x06, 0x5F, 0xF7, 0},
+  };
+  const uint8_t (*packets)[4] = self->sendingDisplayReset ? display : reset;
   while (self->mt32ResetPacket < 4 && bytes + 4 <= self->packetSize) {
     const uint8_t* packet = packets[self->mt32ResetPacket++];
     appendPacket(self, &bytes, packet[0], packet[1], packet[2], packet[3]);
@@ -494,7 +505,10 @@ static bool serviceMidi(Midi* self, int64_t now) {
 
   if (self->mt32ResetPacket == 4) {
     self->mt32ResetPacket = 0;
-    self->mt32ReadyAt = now + 100000;  // Start the song clock after the reset settles.
+    // Wait for the module before the next SysEx or the first song event.
+    self->mt32ReadyAt = now + (self->sendingDisplayReset ? 40000 : 100000);
+    if (!self->sendingDisplayReset) self->displayResetRequested = true;
+    self->sendingDisplayReset = false;
   }
   if (self->mt32ResetPacket) return sendMt32Reset(self, now);
   if (now < self->mt32ReadyAt) return true;
@@ -511,6 +525,12 @@ static bool serviceMidi(Midi* self, int64_t now) {
   }
 
   if (self->restoreMask) return submitTransfer(self, packRestore(self), now);
+  if (self->displayResetRequested &&
+      !(self->mt32ResetRequested && self->status.playback == OTG_PLAYBACK_PLAYING)) {
+    self->displayResetRequested = false;
+    self->sendingDisplayReset = true;
+    return sendMt32Reset(self, now);
+  }
   if (self->streamActive) {
     const int fadeBytes = packFade(self, now);
     if (fadeBytes) return submitTransfer(self, fadeBytes, now);
@@ -911,6 +931,7 @@ void otg_reset(void) {
   if (lock == NULL) return;
   resetMidiOutput(&midi);
   rewindMidi(&midi);
+  midi.displayResetRequested = midi.outputReady;
   xSemaphoreGive(lock);
 }
 
@@ -944,6 +965,7 @@ bool otg_begin_midi_stream(uint32_t connection) {
     ready = midi.streamPackets != NULL;
   }
   if (ready) {
+    if (!midi.streamActive) midi.displayResetRequested = true;
     midi.streamActive = true;
     usb_host_lib_unblock();
   }
@@ -1085,7 +1107,9 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
 bool otg_midi_stream_pending(void) {
   SemaphoreHandle_t lock = lockMidi();
   if (lock == NULL) return false;
-  const bool pending = midi.streamActive && (midi.submitted || midi.streamHead != midi.streamTail ||
+  const bool pending = midi.streamActive && (midi.displayResetRequested || midi.mt32ResetPacket ||
+                                             esp_timer_get_time() < midi.mt32ReadyAt ||
+                                             midi.submitted || midi.streamHead != midi.streamTail ||
                                              midi.restoreMask || midi.silenceChannel < MIDI_CHANNELS);
   xSemaphoreGive(lock);
   return pending;
