@@ -179,8 +179,6 @@ class MDXClass {
   u64_t _startTick;
   u32_t parseDataEnd;
   u16_t _interval;  // 発火周期 us
-  u16_t _beatTickCounter;
-  u8_t _beatPulseTicks;
 
   u16_t _playingTracks;  // プレイ中トラックビット（曲終了検知）
   bool pdxLoaded;
@@ -201,7 +199,6 @@ class MDXClass {
   void _setVoice(u8_t trackNo, u8_t voiceNo);  // 音色設定
   void _setVolume(u8_t trackNo);               // 音量設定
   void _setTempo(u8_t tempo);                  // タイマ周期更新
-  void _updateBeatLed();
   void _endProcedure();  // 演奏終了処理
 };
 

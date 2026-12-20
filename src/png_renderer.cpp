@@ -71,12 +71,12 @@ static bool shouldCapPNGSprite(int width, int height) {
          spriteBytes > kPngFullSpriteSafeBytes;
 }
 
-static void getPNGDecodeSize(int srcW, int srcH, const PngRenderLayout& layout, int* dstW,
-                             int* dstH) {
+static void getPNGDecodeSize(int srcW, int srcH, const PngRenderLayout& layout, int oversample,
+                             int* dstW, int* dstH) {
   const int finalW = clampInt(roundToInt(srcW * layout.zoomX), 1, kPngWorkMaxWidth);
   const int finalH = clampInt(roundToInt(srcH * layout.zoomY), 1, kPngWorkMaxHeight);
-  *dstW = clampInt(finalW * 2, 1, kPngWorkMaxWidth);
-  *dstH = clampInt(finalH * 2, 1, kPngWorkMaxHeight);
+  *dstW = clampInt(finalW * oversample, 1, kPngWorkMaxWidth);
+  *dstH = clampInt(finalH * oversample, 1, kPngWorkMaxHeight);
   if (*dstW > srcW) *dstW = srcW;
   if (*dstH > srcH) *dstH = srcH;
 }
@@ -217,17 +217,27 @@ bool loadPNG(String path, bool AA) {
   int decodeWidth = pngWidth;
   int decodeHeight = pngHeight;
   if (useCappedSprite) {
-    getPNGDecodeSize(pngWidth, pngHeight, layout, &decodeWidth, &decodeHeight);
+    getPNGDecodeSize(pngWidth, pngHeight, layout, 2, &decodeWidth, &decodeHeight);
   }
 
   void* spriteBuffer = sprPng->createSprite(decodeWidth, decodeHeight);
   if (spriteBuffer == nullptr && !useCappedSprite) {
     useCappedSprite = true;
-    getPNGDecodeSize(pngWidth, pngHeight, layout, &decodeWidth, &decodeHeight);
-    sprPng->deleteSprite();
+    getPNGDecodeSize(pngWidth, pngHeight, layout, 2, &decodeWidth, &decodeHeight);
     spriteBuffer = sprPng->createSprite(decodeWidth, decodeHeight);
   }
   if (spriteBuffer == nullptr) {
+    getPNGDecodeSize(pngWidth, pngHeight, layout, 1, &decodeWidth, &decodeHeight);
+    spriteBuffer = sprPng->createSprite(decodeWidth, decodeHeight);
+  }
+  if (spriteBuffer == nullptr) {
+    constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    constexpr uint32_t ramCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    Serial.printf("PNG sprite %dx%d alloc failed: PSRAM free=%u largest=%u, RAM free=%u largest=%u\n",
+                  decodeWidth, decodeHeight, (unsigned)heap_caps_get_free_size(psramCaps),
+                  (unsigned)heap_caps_get_largest_free_block(psramCaps),
+                  (unsigned)heap_caps_get_free_size(ramCaps),
+                  (unsigned)heap_caps_get_largest_free_block(ramCaps));
     setPNGError(String("PNG sprite alloc error:\n") + String(decodeWidth) + "x" +
                 String(decodeHeight) + "\n" + path);
     sprPng->deleteSprite();

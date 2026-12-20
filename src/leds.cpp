@@ -3,6 +3,8 @@
 #include <Adafruit_AW9523.h>
 #include <Wire.h>
 
+#include <algorithm>
+
 #include "common.h"
 #include "disp.h"
 
@@ -12,6 +14,10 @@
  * P1_0..P1_7 = pin 8..15
  */
 namespace {
+constexpr u8_t BEAT_LED_PIN = 11;  // P1_3
+constexpr u8_t BEAT_LED_BRIGHTNESS = 8;
+constexpr uint32_t BEAT_PULSE_US = 80000;
+constexpr uint32_t BEAT_PULSE_MAX_TICKS = 8;
 constexpr u16_t LED_TEST_DELAY_MS = 32;
 constexpr u8_t LED_TEST_HEAD_BRIGHTNESS = 5;
 constexpr u8_t LED_TEST_TAIL_BRIGHTNESS = 2;
@@ -103,6 +109,31 @@ void LedClass::setAll(u8_t brightness) {
   for (u8_t pin = 0; pin < PIN_COUNT; pin++) {
     _aw9523->analogWrite(pin, brightness);
   }
+}
+
+void LedClass::tickBeat(uint16_t wholeNoteTicks, uint32_t intervalUs) {
+  if (!_ready) return;
+
+  // 1 tick を位相の4単位として、全音符の長さが4の倍数でなくても拍を刻む。
+  if (_beatPhase < 4) {
+    set(BEAT_LED_PIN, BEAT_LED_BRIGHTNESS);
+    _beatOn = true;
+  } else if (_beatOn) {
+    const uint32_t requestedTicks = (BEAT_PULSE_US + intervalUs / 2) / intervalUs;
+    const uint32_t pulseTicks = std::max<uint32_t>(1, std::min(requestedTicks, BEAT_PULSE_MAX_TICKS));
+    if (_beatPhase >= pulseTicks * 4) {
+      set(BEAT_LED_PIN, 0);
+      _beatOn = false;
+    }
+  }
+  _beatPhase += 4;
+  if (_beatPhase >= wholeNoteTicks) _beatPhase %= wholeNoteTicks;
+}
+
+void LedClass::resetBeat() {
+  if (_beatOn) set(BEAT_LED_PIN, 0);
+  _beatOn = false;
+  _beatPhase = 0;
 }
 
 bool LedClass::ready() const {

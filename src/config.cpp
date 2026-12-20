@@ -12,8 +12,11 @@
 #include "input.h"
 #include "nd.h"
 #include "okim6258.h"
+#include "zmusic.h"
 
 Preferences preferences;
+static constexpr const char* kNodePathKey = "node_path";
+static constexpr const char* kLegacyMidiNodePathKey = "midi_node_path";
 static constexpr const char* kLastViewKey = "last_view";
 static portMUX_TYPE lastViewMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -66,6 +69,8 @@ static const char* configSlug(tConfig item) {
       return "control";
     case CFG_VWROTATE:
       return "vwrotate";
+    case CFG_MIDI_DELAY:
+      return "mididelay";
     case CFG_MODE:
       return "mode";
     default:
@@ -214,18 +219,27 @@ void NDConfig::init() {
                    {"Left", "Right"},
                    {VW_ROTATE_OFF, VW_ROTATE_ON}});
 
+  items.push_back({"mididelay",
+                   3,  // 20ms
+                   "MIDI遅延補正",
+                   "MIDI Delay",
+                   {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
+                   {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
+                   {5, 10, 15, 20, 25, 30, 35}});
+
   items.push_back({"mode",
                    0,
                    "動作モード",
                    "Mode",
-                   {"プレーヤー", "シリアル"},
-                   {"Player", "Serial"},
-                   {MODE_PLAYER, MODE_SERIAL}});
+                   {"プレーヤー", "シリアル", "MIDI"},
+                   {"Player", "Serial", "MIDI"},
+                   {MODE_PLAYER, MODE_SERIAL, MODE_MIDI}});
 
   preferences.begin("NanoDrive");
 }
 
 void NDConfig::applyCfg() {
+  setZMusicMidiDelayMs(get(CFG_MIDI_DELAY));
   nju72342.setFadeoutDuration(get(CFG_FADEOUT));
   const tNJU7234X_GAIN inputGain = amplifyToInputGain(get(CFG_AMPLIFY));
   nju72342.setInputGain(3, inputGain);
@@ -251,7 +265,7 @@ void NDConfig::saveCfgNow() {
 
 // 最後に開いたノード保存
 void NDConfig::saveNodePath(const String& nodePath) {
-  preferences.putString("node_path", nodePath);
+  preferences.putString(kNodePathKey, nodePath);
   // Serial.printf("save: node_path %s\n", nodePath.c_str());
 }
 
@@ -301,7 +315,8 @@ void NDConfig::loadCfg() {
 
 // 最後に開いたノード取得
 String NDConfig::loadNodePath() {
-  return preferences.getString("node_path");
+  if (preferences.isKey(kNodePathKey)) return preferences.getString(kNodePathKey);
+  return preferences.getString(kLegacyMidiNodePathKey);
 }
 
 tLastView NDConfig::loadLastView() {
