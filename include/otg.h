@@ -72,7 +72,7 @@ otg_status_t otg_get_status(void);
 
 // A new value is published on every change of MIDI output availability. Bit 0 is readiness.
 uint32_t otg_midi_connection(void);
-bool otg_begin_midi_stream(uint32_t connection);
+bool otg_begin_midi_stream(uint32_t connection, bool laOnly);
 void otg_fade_midi_stream(uint16_t durationMs);
 // Prioritize Note On over selected controls on other channels within this song tick.
 void otg_set_midi_tick(bool active);

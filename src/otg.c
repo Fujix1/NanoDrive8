@@ -12,6 +12,7 @@
 #include <usb/usb_helpers.h>
 #include <usb/usb_host.h>
 
+#include "midi_devices.h"
 #include "qtma.h"
 #include "smf.h"
 
@@ -20,7 +21,9 @@ extern void otg_decode_title(const uint8_t* text, size_t length, char* dest, siz
 
 enum { MIDI_CACHE_SIZE = 256 * 1024, MIDI_PATH_CAPACITY = 512 };
 enum { MIDI_STREAM_PACKETS = 256, MIDI_STREAM_MASK = MIDI_STREAM_PACKETS - 1 };
-enum { MIDI_BULK_PACKETS_PER_TRANSFER = 4 };
+// USB completion only acknowledges the adapter, not its serial output.
+// Keep at most four USB-MIDI events plus one millisecond of DIN data queued.
+enum { MIDI_TRANSFER_LIMIT = 16, MIDI_BYTE_US = 320, MIDI_LEAD_US = 1000 };
 
 typedef struct {
   uint8_t bytes[3], count, status;
@@ -45,6 +48,7 @@ typedef struct {
   int64_t startUs, nextUs;
   uint32_t durationUs;
   uint8_t gain;
+  bool updating;
 } MidiFade;
 
 typedef struct {
@@ -68,14 +72,16 @@ typedef struct {
   usb_transfer_t* transfer;
   usb_host_client_handle_t outputClient;
   uint16_t packetSize;
-  uint16_t streamTransferSize;
+  int64_t dinReadyAt;
   bool outputReady;
   bool streamActive;
+  bool streamLaOnly;
   bool streamTick;
   uint8_t (*streamPackets)[4];
   // [streamTail, streamHead) can be sent. [streamHead, streamWrite) holds this tick's controls.
   unsigned streamHead, streamTail, streamWrite;
   MidiByteStream stream;
+  uint8_t gsResetPart;
   bool pending;
   bool submitted;
   int64_t lastSubmit;
@@ -118,13 +124,15 @@ uint32_t otg_midi_connection(void) {
 static void setOutputReady(Midi* self, bool ready) {
   if (self->outputReady == ready) return;
   self->outputReady = ready;
-  self->displayResetRequested = ready;
+  self->displayResetRequested = false;
   self->sendingDisplayReset = false;
   __atomic_add_fetch(&midiConnection, 1, __ATOMIC_RELEASE);
 }
 
 static void clearMidiStream(Midi* self) {
   self->streamActive = false;
+  self->gsResetPart = 0;
+  self->streamLaOnly = false;
   self->streamTick = false;
   self->streamHead = self->streamTail = self->streamWrite = 0;
   self->stream = (MidiByteStream){0};
@@ -170,6 +178,7 @@ static void rewindMidi(Midi* self) {
   // The file header and first event were checked when it was opened.
   smf_start(&self->player, self->file.data, self->file.size);
   self->next = smf_next_loop(&self->player, &self->event, &self->loop);
+  self->displayResetRequested = self->outputReady && midi_is_la_only(self->player.midiDevices);
   if (self->outputReady) self->status.playback = OTG_PLAYBACK_READY;
 }
 
@@ -206,7 +215,7 @@ static esp_err_t openMidi(MidiFile* file) {
     return ESP_ERR_INVALID_RESPONSE;
   }
   midi.file = *file;
-  midi.displayResetRequested = midi.outputReady;
+  midi.displayResetRequested = midi.outputReady && midi_is_la_only(player.midiDevices);
   midi.player = player;
   midi.event = event;
   midi.next = next;
@@ -225,7 +234,8 @@ static void playMidi(Midi* self) {
     resetMidiOutput(self);
     rewindMidi(self);
   }
-  if (self->status.playback == OTG_PLAYBACK_READY) self->mt32ResetRequested = true;
+  if (self->status.playback == OTG_PLAYBACK_READY)
+    self->mt32ResetRequested = midi_is_la_only(self->player.midiDevices);
   self->status.playback = OTG_PLAYBACK_PLAYING;
 }
 
@@ -275,7 +285,6 @@ typedef struct {
   uint8_t interfaceNumber;
   uint8_t endpoint;
   uint16_t packetSize;
-  bool bulk;
 } MidiOutput;
 
 static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* connected,
@@ -315,7 +324,6 @@ static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* con
         output->interfaceNumber = interface->bInterfaceNumber;
         output->endpoint = endpoint->bEndpointAddress;
         output->packetSize = packetSize;
-        output->bulk = type == USB_TRANSFER_TYPE_BULK;
       }
     }
   }
@@ -336,12 +344,12 @@ static void onTransferComplete(usb_transfer_t* completed) {
 }
 
 static esp_err_t initTransfer(Midi* self, usb_device_handle_t device, const MidiOutput* port) {
-  const uint16_t streamSize = port->packetSize * (port->bulk ? MIDI_BULK_PACKETS_PER_TRANSFER : 1);
-  const esp_err_t result = usb_host_transfer_alloc(streamSize, 0, &self->transfer);
+  const uint16_t limit = port->packetSize < MIDI_TRANSFER_LIMIT ? port->packetSize : MIDI_TRANSFER_LIMIT;
+  const esp_err_t result = usb_host_transfer_alloc(limit, 0, &self->transfer);
   if (result != ESP_OK) return result;
 
-  self->packetSize = port->packetSize;
-  self->streamTransferSize = streamSize;
+  self->packetSize = limit;
+  self->dinReadyAt = 0;
   self->transfer->device_handle = device;
   self->transfer->bEndpointAddress = port->endpoint;
   self->transfer->context = self;
@@ -404,7 +412,10 @@ static int packFade(Midi* self, int64_t now) {
   MidiFade* fade = &self->fade;
   if (!fade->durationUs || now < fade->nextUs || self->sysexOpen) return 0;
   const int64_t elapsed = now - fade->startUs;
-  fade->gain = elapsed >= fade->durationUs ? 0 : 127 - elapsed * 127 / fade->durationUs;
+  // Finish the same gain across short transfers before computing the next step.
+  if (!fade->updating || elapsed >= fade->durationUs)
+    fade->gain = elapsed >= fade->durationUs ? 0 : 127 - elapsed * 127 / fade->durationUs;
+  fade->updating = true;
   int bytes = 0;
   for (unsigned ch = 0; ch < MIDI_CHANNELS; ++ch) {
     ChannelVolume* v = &fade->channels[ch];
@@ -414,6 +425,7 @@ static int packFade(Midi* self, int64_t now) {
     appendPacket(self, &bytes, 0x0B, 0xB0 | ch, 7, value);
     v->sent = value;
   }
+  fade->updating = false;
   fade->nextUs = now + 40000;  // Leave bandwidth for notes over DIN MIDI.
   return bytes;
 }
@@ -428,6 +440,23 @@ static int packRestore(Midi* self) {
   return bytes;
 }
 
+static bool endsSysEx(const uint8_t* packet) {
+  const uint8_t cin = packet[0] & 15;
+  return (cin >= 5 && cin <= 7 && packet[cin - 4] == 0xf7) ||
+         (cin == 15 && packet[1] == 0xf7);
+}
+
+static int64_t dinDeadline(int64_t previous, int64_t now, const uint8_t* data, int bytes) {
+  // USB-MIDI CIN determines the payload length, excluding header and padding.
+  static const uint8_t lengths[16] = {0, 0, 2, 3, 3, 1, 2, 3, 3, 3, 3, 3, 2, 2, 3, 1};
+  int payload = 0;
+  for (int i = 0; i < bytes; i += 4) payload += lengths[data[i] & 15];
+  int64_t end = (previous > now ? previous : now) + payload * MIDI_BYTE_US;
+  // Drain through F7 and leave a 1 ms gap before starting another transfer.
+  if (bytes && endsSysEx(data + bytes - 4)) end += MIDI_LEAD_US + 1000;
+  return end;
+}
+
 static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
   int bytes = 0;
   while (self->next == SMF_EVENT && self->event.timeUs <= elapsed &&
@@ -438,7 +467,8 @@ static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
     if (event->cin == 0x04) self->sysexOpen = true;
     if (event->cin >= 0x05 && event->cin <= 0x07) self->sysexOpen = false;
     self->next = smf_next_loop(&self->player, &self->event, &self->loop);
-    if (sysexOnly && !self->sysexOpen) break;
+    if ((sysexOnly && !self->sysexOpen) ||
+        endsSysEx(self->transfer->data_buffer + bytes - 4)) break;
   }
   return bytes;
 }
@@ -463,13 +493,14 @@ static int packSilence(Midi* self) {
 
 static int packStream(Midi* self) {
   int bytes = 0;
-  while (self->streamHead != self->streamTail && bytes + 4 <= self->streamTransferSize) {
+  while (self->streamHead != self->streamTail && bytes + 4 <= self->packetSize) {
     const uint8_t* event = self->streamPackets[self->streamTail];
-    if (!appendMusic(self, &bytes, self->streamTransferSize,
+    if (!appendMusic(self, &bytes, self->packetSize,
                      event[0], event[1], event[2], event[3])) break;
     if (event[0] == 0x04) self->sysexOpen = true;
     if (event[0] >= 0x05 && event[0] <= 0x07) self->sysexOpen = false;
     self->streamTail = (self->streamTail + 1) & MIDI_STREAM_MASK;
+    if (endsSysEx(event)) break;
   }
   return bytes;
 }
@@ -494,6 +525,30 @@ static bool sendMt32Reset(Midi* self, int64_t now) {
   return submitTransfer(self, bytes, now);
 }
 
+// ZMD can split a GS Reset across several $EC commands. Match the packets
+// after transmission, independent of command and USB transfer boundaries.
+static bool streamSentGsReset(Midi* self, const uint8_t* data, int bytes) {
+  static const uint8_t reset[][4] = {
+      {4, 0xf0, 0x41, 0}, {4, 0x42, 0x12, 0x40},
+      {4, 0, 0x7f, 0}, {6, 0x41, 0xf7, 0},
+  };
+  for (int i = 0; i < bytes; i += 4) {
+    const uint8_t* packet = data + i;
+    if (packet[0] == 15 && packet[1] >= 0xf8) continue;
+    if (memcmp(packet, reset[0], 3) == 0) {
+      self->gsResetPart = 1;  // Device ID varies.
+    } else if (self->gsResetPart && memcmp(packet, reset[self->gsResetPart], 4) == 0) {
+      if (++self->gsResetPart == 4) {
+        self->gsResetPart = 0;
+        return true;  // packStream ends the transfer at F7.
+      }
+    } else {
+      self->gsResetPart = 0;
+    }
+  }
+  return false;
+}
+
 static bool serviceMidi(Midi* self, int64_t now) {
   if (self->pending) return now - self->lastSubmit < 1000000;
   if (self->submitted) {
@@ -501,6 +556,11 @@ static bool serviceMidi(Midi* self, int64_t now) {
     if (self->transfer->status != USB_TRANSFER_STATUS_COMPLETED ||
         self->transfer->actual_num_bytes != self->transfer->num_bytes)
       return false;
+    self->dinReadyAt = dinDeadline(self->dinReadyAt, now, self->transfer->data_buffer,
+                                   self->transfer->actual_num_bytes);
+    if (self->streamActive && streamSentGsReset(self, self->transfer->data_buffer,
+                                                self->transfer->actual_num_bytes))
+      self->dinReadyAt += 100000;  // Allow the module to reset before pitch bend range and other CCs.
   }
 
   if (self->mt32ResetPacket == 4) {
@@ -510,6 +570,7 @@ static bool serviceMidi(Midi* self, int64_t now) {
     if (!self->sendingDisplayReset) self->displayResetRequested = true;
     self->sendingDisplayReset = false;
   }
+  if (now + MIDI_LEAD_US < self->dinReadyAt) return true;
   if (self->mt32ResetPacket) return sendMt32Reset(self, now);
   if (now < self->mt32ReadyAt) return true;
 
@@ -525,6 +586,15 @@ static bool serviceMidi(Midi* self, int64_t now) {
   }
 
   if (self->restoreMask) return submitTransfer(self, packRestore(self), now);
+  // Recheck queued requests after a song change. An in-flight SysEx finishes above.
+  if (self->displayResetRequested || self->mt32ResetRequested) {
+    const bool laOnly = self->streamActive ? self->streamLaOnly
+        : self->file.data && midi_is_la_only(self->player.midiDevices);
+    if (!laOnly) {
+      self->displayResetRequested = false;
+      self->mt32ResetRequested = false;
+    }
+  }
   if (self->displayResetRequested &&
       !(self->mt32ResetRequested && self->status.playback == OTG_PLAYBACK_PLAYING)) {
     self->displayResetRequested = false;
@@ -619,6 +689,7 @@ static bool recoverMidiOutput(Midi* self, usb_host_client_handle_t client,
   self->finishSysex = false;
   self->mt32ResetPacket = 0;
   self->mt32ReadyAt = 0;
+  self->dinReadyAt = 0;
   self->silenceChannel = MIDI_CHANNELS;
   self->sentMidi = true;  // Stop leftover notes when playback is requested again.
   setOutputReady(self, true);
@@ -708,6 +779,7 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
   self->finishSysex = false;
   self->mt32ResetPacket = 0;
   self->mt32ReadyAt = 0;
+  self->dinReadyAt = 0;
   self->silenceChannel = MIDI_CHANNELS;
   xSemaphoreGive(lock);
 }
@@ -931,7 +1003,6 @@ void otg_reset(void) {
   if (lock == NULL) return;
   resetMidiOutput(&midi);
   rewindMidi(&midi);
-  midi.displayResetRequested = midi.outputReady;
   xSemaphoreGive(lock);
 }
 
@@ -955,7 +1026,7 @@ void otg_fade_midi_stream(uint16_t durationMs) {
   xSemaphoreGive(lock);
 }
 
-bool otg_begin_midi_stream(uint32_t connection) {
+bool otg_begin_midi_stream(uint32_t connection, bool laOnly) {
   SemaphoreHandle_t lock = lockMidi();
   if (lock == NULL) return false;
   bool ready = midi.outputReady && connection == otg_midi_connection() && midi.file.data == NULL;
@@ -965,7 +1036,8 @@ bool otg_begin_midi_stream(uint32_t connection) {
     ready = midi.streamPackets != NULL;
   }
   if (ready) {
-    if (!midi.streamActive) midi.displayResetRequested = true;
+    midi.streamLaOnly = laOnly;
+    if (!midi.streamActive) midi.displayResetRequested = laOnly;
     midi.streamActive = true;
     usb_host_lib_unblock();
   }
@@ -1085,6 +1157,7 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
     const size_t before = size;
     // Setup dumps can fill the queue while the USB-DIN interface drains a bulk transfer.
     const int64_t timeoutUs = midi.streamTick ? 50000 : 1200000;
+    if (midi.dinReadyAt > lastProgress) lastProgress = midi.dinReadyAt;
     const bool queueWasEmpty = midi.streamHead == midi.streamTail;
     while (size && ((midi.streamTail - midi.streamWrite - 1) & MIDI_STREAM_MASK) >= 2) {
       streamMidiByte(&midi, *data++);
@@ -1097,7 +1170,7 @@ bool otg_send_midi_bytes(const uint8_t* data, size_t size) {
     xSemaphoreGive(lock);
     if (!size) return true;
     const int64_t now = esp_timer_get_time();
-    if (before != size) lastProgress = now;
+    if (before != size && now > lastProgress) lastProgress = now;
     if (now - lastProgress >= timeoutUs) return false;
     vTaskDelay(1);
   }
@@ -1109,6 +1182,7 @@ bool otg_midi_stream_pending(void) {
   if (lock == NULL) return false;
   const bool pending = midi.streamActive && (midi.displayResetRequested || midi.mt32ResetPacket ||
                                              esp_timer_get_time() < midi.mt32ReadyAt ||
+                                             esp_timer_get_time() < midi.dinReadyAt ||
                                              midi.submitted || midi.streamHead != midi.streamTail ||
                                              midi.restoreMask || midi.silenceChannel < MIDI_CHANNELS);
   xSemaphoreGive(lock);

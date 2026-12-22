@@ -688,20 +688,7 @@ void writeMidiSetup(const uint8_t* data, size_t size) {
   if (midiWriteFailed) return;
   // USB 転送完了後も USB-DIN 変換器内に残る初期化データを考慮する。
   midiSetupReadyUs = std::max(now, midiSetupReadyUs) + size * 320ULL;
-  static constexpr uint8_t gsReset[] = {0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7};
-  if (size == 11 && data[0] == 0xf0 && data[1] == 0x41 &&
-      std::memcmp(data + 3, gsReset, sizeof(gsReset)) == 0) {
-    // リセット中に続く音色・エフェクト設定を送らない。
-    const uint64_t deadline = micros64() + 1000000;
-    while (otg_midi_stream_pending() || micros64() < midiSetupReadyUs) {
-      if (micros64() >= deadline || otg_midi_connection() != midiConnection) {
-        midiWriteFailed = true;
-        return;
-      }
-      vTaskDelay(1);
-    }
-    delay(100);
-  }
+  // GS Reset の待機は分割データも含めて USB 送信完了時に行う。
 }
 
 void sendMidiDump(const uint8_t* filename, size_t length) {
@@ -801,7 +788,7 @@ bool prepareZMusicMidi(const String& folder) {
   if (ND::currentMode != MODE_MIDI || !zmusic_has_midi_output()) return false;
   watchMidiConnection = true;
   midiConnection = otg_midi_connection();
-  midiStreaming = otg_begin_midi_stream(midiConnection);
+  midiStreaming = otg_begin_midi_stream(midiConnection, zmusic_midi_is_la_only());
   if (!midiStreaming) return false;
   if (!localEvents) {
     localEvents = static_cast<LocalEvent*>(heap_caps_malloc(

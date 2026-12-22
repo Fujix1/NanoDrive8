@@ -80,11 +80,12 @@ struct Input {
     *this = next;
     return true;
   }
-  bool integer(uint32_t& value, bool& negative, uint32_t limit, bool sameLine) {
+  bool integer(uint32_t& value, bool& negative, uint32_t limit, bool sameLine, bool allowSignOnly = false) {
     spaces(sameLine);
     Input next = *this;
     negative = next.consume('-');
     // get_num は負号の後でも skip_plus2、skip_spc2 の順で読み進める。
+    const bool hasSign = negative || next.peek() == '+';
     while (next.peek() == '+') ++next.p;
     next.spaces(true);
     const int radix = next.consume('$') ? 16 : next.consume('%') ? 2 : 10;
@@ -99,7 +100,8 @@ struct Input {
       ++next.p;
       found = true;
     }
-    if (!found) return false;
+    // ZMSC.HAS の wrt_send_data は get_num が符号だけを読んだ場合も値 0 を出力する。
+    if (!found && !(allowSignOnly && hasSign && radix == 10)) return false;
     *this = next;
     return true;
   }
@@ -140,16 +142,16 @@ struct Output {
 };
 
 bool writeMidiBytes(Output& out, Input& in, unsigned directMax, bool sameLine,
-                    unsigned& checksum) {
+                    unsigned& checksum, bool allowSignOnly = false) {
   for (;;) {
     while (in.consume(',')) in.spaces(sameLine);
     uint32_t value;
     bool negative;
-    if (!in.integer(value, negative, UINT32_MAX, sameLine)) {
+    if (!in.integer(value, negative, UINT32_MAX, sameLine, allowSignOnly)) {
       if (digit(in.peek()) || in.peek() == '$' || in.peek() == '%') return false;
       break;
     }
-    if (negative) return false;
+    if (negative && !(allowSignOnly && value == 0)) return false;
     if (value <= directMax) {
       out.put(value);
       checksum += value;
@@ -703,7 +705,11 @@ struct Track {
   bool velocity(int n, int sign, bool extended) {
     const bool relative = sign == '+' || sign == '-';
     if (relative && (!inRange(n, -127, 127) || n == 0)) return false;
-    if (!relative && n != kMissing && !inRange(n, 0, 127)) return false;
+    // ZMSC.HAS mml_atu0: u / @u の絶対指定は tst.b で下位バイトの符号だけを検査する。
+    if (!relative && n != kMissing) {
+      n &= 0xff;
+      if (n >= 128) return false;
+    }
     restoreVelocity();
     velocityEnabled = false;
     if (!extended && relative) {
@@ -903,7 +909,7 @@ struct Track {
     if (command == 0xec) out->word(0);
     const size_t start = out->pos;
     unsigned checksum = 0;
-    if (!writeMidiBytes(*out, in, command == 0xec ? 255 : 127, true, checksum)) return false;
+    if (!writeMidiBytes(*out, in, command == 0xec ? 255 : 127, true, checksum, true)) return false;
     const size_t count = out->pos - start;
     if (!count || count > 65535) return false;
     if (command == 0xec) {
@@ -978,7 +984,7 @@ struct Track {
     }
     in.spaces(true);
     const int sign = in.peek();
-    const bool wideNumber = c == 'T' || c == '=' || c == 'H' ||
+    const bool wideNumber = c == 'T' || c == 'U' || c == '=' || c == 'H' ||
                             (c == 'I' && !extended && midi) || (c == 'J' && extended);
     const int n = in.number(true, wideNumber ? INT32_MAX : UINT16_MAX);
     switch (c) {

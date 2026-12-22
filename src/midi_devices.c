@@ -65,6 +65,14 @@ void midi_read_sysex(uint32_t* devices, const uint8_t* data, size_t size) {
   midi_read_model(devices, data[0], data[2]);
 }
 
+bool midi_is_la_only(uint32_t devices) {
+  unsigned families = devices & 0xff;
+  for (unsigned i = 0; i < sizeof(midi_devices) / sizeof(midi_devices[0]); ++i) {
+    if (devices & (1u << (8 + i))) families |= midi_devices[i].family;
+  }
+  return families == MIDI_LA;
+}
+
 const char* midi_device_name(uint32_t devices, unsigned index) {
   // Low byte stores families, upper bits store explicit device names.
   unsigned families = devices & 0xff;

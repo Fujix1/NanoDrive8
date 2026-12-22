@@ -37,6 +37,7 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput outp
 // ポインタは読み込んだ曲データを参照し、次の読み込みまで有効。
 const uint8_t* zmusic_comment(size_t* length);
 // メタデータから判明した MIDI 機器。index は 0 始まりで、末尾は NULL。
+bool zmusic_midi_is_la_only(void);
 const char* zmusic_midi_device_name(unsigned index);
 typedef void (*ZMusicMidiOutput)(const uint8_t* data, size_t size);
 typedef void (*ZMusicMidiDump)(const uint8_t* filename, size_t length);

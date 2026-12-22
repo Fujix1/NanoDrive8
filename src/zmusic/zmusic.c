@@ -38,7 +38,7 @@ typedef struct {
   const uint8_t* data;
   uint32_t wave_ticks;
   uint16_t interval, wait;
-  uint8_t index, increment, remainder;
+  uint8_t index, increment, remainder, mask;
   int8_t depth, level, direction, step;
   bool pending, chain;
 } AmplitudeSequence;
@@ -716,6 +716,10 @@ void zmusic_send_midi_setup(ZMusicMidiDump send_dump) {
   }
 }
 
+bool zmusic_midi_is_la_only(void) {
+  return uses_midi && midi_is_la_only(midi_devices_found);
+}
+
 const char* zmusic_midi_device_name(unsigned index) {
   return uses_midi ? midi_device_name(midi_devices_found, index) : NULL;
 }
@@ -781,7 +785,7 @@ static unsigned command_args(uint8_t command) {
     case 0x82: case 0x83: case 0x84: case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xbf:
     case 0xf0:
       return 0;
-    case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa5: case 0xa6: case 0xa7:
+    case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5: case 0xa6: case 0xa7:
     case 0xa9: case 0xaa: case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf: case 0xb6:
     case 0xb4: case 0xb7: case 0xb8: case 0xb9: case 0xbb: case 0xbc: case 0xbd: case 0xbe:
     case 0xc0: case 0xc7: case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: case 0xcd: case 0xce:
@@ -798,7 +802,7 @@ static unsigned command_args(uint8_t command) {
     case 0xd1: case 0xd2: case 0xd6: case 0xe8:
       return 4;
     case 0xfe: return 5;
-    case 0xba: case 0xe3: return 8;
+    case 0xba: case 0xe3: case 0xe5: return 8;
     case 0xef: return 9;
     case 0xe0: case 0xe1: return 11;
     case 0xe2: return 13;
@@ -1425,8 +1429,8 @@ static void prepare_midi_notes(Track* track, const uint8_t* notes, unsigned coun
     if (!track->am_sequence.interval) track->am_sequence.interval = 1;
     track->am_sequence.wait = track->am_sequence.interval;
     track->am_sequence.pending = false;
-    if (track->am_sequence.data[0] & 1)
-      write_midi_arcc(track, track->am_sequence.data[1]);
+    if (track->am_sequence.mask & 1)
+      write_midi_arcc(track, track->am_sequence.data[0]);
   }
   if (track->aftertouch_enabled && (!tied || track->aftertouch_pending)) {
     track->aftertouch_index = 1;
@@ -1510,9 +1514,9 @@ static void start_note(Track* track, uint8_t note, bool tied) {
     sequence->pending = false;
     sequence->chain = false;
     track->am_wait = track->am_wave >= FIRST_USER_WAVE ? track->am_speed : 0;
-    if (sequence->data[0] & 1) {
+    if (sequence->mask & 1) {
       sequence->depth = sequence->level = 0;
-      if (track->am_wave < FIRST_USER_WAVE) set_am_depth(track, sequence->data[1]);
+      if (track->am_wave < FIRST_USER_WAVE) set_am_depth(track, sequence->data[0]);
     }
   }
   if (track->aftertouch_enabled && (!tied || track->aftertouch_pending)) {
@@ -1714,8 +1718,8 @@ static int advance_am_sequence(Track* track) {
   }
   const unsigned index = sequence->index;
   const unsigned period = am_period(track);
-  if (sequence->data && (new_interval || sequence->chain) && index < 8 && (sequence->data[0] & (1u << index))) {
-    const unsigned next = sequence->data[index + 1];
+  if (sequence->data && (new_interval || sequence->chain) && index < 8 && (sequence->mask & (1u << index))) {
+    const unsigned next = sequence->data[index];
     bool ready = sequence->wave_ticks == (track->am_wave == 3 ? 0 : period);
     if (track->am_wave == 1 || track->am_wave == 2)
       ready &= (sequence->level < 0) == (next >= 128);
@@ -1758,8 +1762,8 @@ static void update_amplitude_modulation(Track* track) {
     AmplitudeSequence* sequence = &track->am_sequence;
     if (sequence->wait && --sequence->wait == 0 && ++sequence->index < 8) {
       sequence->wait = sequence->interval;
-      if (sequence->data[0] & (1u << sequence->index))
-        write_midi_arcc(track, sequence->data[sequence->index + 1]);
+      if (sequence->mask & (1u << sequence->index))
+        write_midi_arcc(track, sequence->data[sequence->index]);
     }
     return;
   }
@@ -1925,7 +1929,12 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     if (track->step == 0 || (command == 0xe0 && args[0] >= 128)) return false;
     const bool tied = track->gate != 0;
     track->gate = gate;
-    track->slide_pitch = 0;
+    // A same-note tie skips midi_note_on in the original driver. Keep the
+    // portamento endpoint until a real note-on resets the pitch wheel.
+    const uint8_t note = wide ? args[0] : command;
+    const bool holdSlide = midi && tied && command != 0xe0 && !track->midi_bend_tie &&
+                           !track->bend_enabled && midi_note_is_on(track, note);
+    if (!holdSlide) track->slide_pitch = 0;
     track->slide_direction = 0;
     track->bend_slide = false;
     if (command == 0xe0) {
@@ -1937,7 +1946,6 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->slide_direction = args[10] == 0xff ? -1 : args[10] == 1;
     }
     // ワード音長のノート番号は上位ビットが立つと休符またはウェイトになる。
-    const uint8_t note = wide ? args[0] : command;
     if (note == 0xd0) {
       // 原版の w_com と同様に、ウェイトの開始時にキーオフしない。
       track->gate = 0;
@@ -2089,6 +2097,12 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       }
       return true;
     }
+    // Legacy MIDI data uses A4 cc / E5 v0..v7 instead of 9A / EF.
+    case 0xa4:
+      args = take(reader, 1);
+      if (!midi || !args || args[0] >= 128) return false;
+      track->midi_arcc = args[0];
+      return true;
     case 0xa5:
       args = take(reader, 1);
       if (!args) return false;
@@ -2546,9 +2560,12 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       track->pitch_sequence.pending = true;
       track->modulation_enabled = true;
       return true;
+    case 0xe5:
     case 0xef:
-      args = take(reader, 9);
+      if (command == 0xe5 && !midi) return false;
+      args = take(reader, command == 0xe5 ? 8 : 9);
       if (!args) return false;
+      track->am_sequence.mask = command == 0xe5 ? 0xff : *args++;
       track->am_sequence.data = args;
       track->am_sequence.pending = true;
       track->am_enabled = true;
@@ -2656,7 +2673,9 @@ static void advance_track(Track* track, uint16_t* midi_fade_channels) {
   const bool fmAm = fm && track->am_enabled && !track->am_sequence.data &&
                     track->am_wave < FIRST_USER_WAVE;
   if (fmAm) update_amplitude_modulation(track);
-  if (fmPitch) update_pitch_effects(track);
+  // int_ope_midi runs port_ope before dec_step, including the final tick.
+  const bool midiPort = midi && track->step && track->slide_direction && !track->bend_slide;
+  if (fmPitch || midiPort) update_pitch_effects(track);
   if (track->step && --track->step) {
     if (track->chord_next < track->chord_count && --track->chord_wait == 0) {
       start_chord_voice(track);
@@ -2664,7 +2683,7 @@ static void advance_track(Track* track, uint16_t* midi_fade_channels) {
     }
     if (track->key_on && (midi ||
         (track->channel < FM_CHANNELS && key_owner[track->channel] == track))) {
-      if (!fmPitch) update_pitch_effects(track);
+      if (!fmPitch && !midiPort) update_pitch_effects(track);
       if (!fmAm) update_amplitude_modulation(track);
     }
     if (track->key_on && track->aftertouch_enabled && track->aftertouch_index < 8 &&
