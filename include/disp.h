@@ -72,6 +72,8 @@ typedef struct {
   int64_t time;
   u32_t no, maxFiles;
   bool compressed;
+  uint32_t midiDevices;
+  void setMidiDevices(uint32_t devices);
 } tDispData;
 
 // void redrawOnCore0();

@@ -8,6 +8,7 @@
 #include "ndsif.h"
 #include "okim6258.h"
 #include "otg.h"
+#include "midi_devices.h"
 #include "pics.h"
 #include "png_renderer.h"
 #include "serialaudio.h"
@@ -1355,6 +1356,17 @@ static void drawPlayerMidiFooter(const char* label) {
 }
 
 static void updatePlayerMidiFooter(const otg_status_t& status) {
+  // The SMF system may become known after the initial screen draw.
+  auto& data = playerWindow.dispData;
+  if (ND::fileFormat == FileFormat::SMF && status.fileError == ESP_OK) {
+    if (data.midiDevices != status.midiDevices) {
+      data.setMidiDevices(status.midiDevices);
+      lblAuthor.setCaption(ndConfig.get(CFG_LANG) == LANG_JA ? data.authorJp : data.authorEn);
+      lcd.setClipRect(28, kPlayerDetailsY + 20, LCD_W - 28, 17);
+      frameBuffer.pushSprite(0, 0);
+      lcd.clearClipRect();
+    }
+  }
   const char* label = midiConnectionLabel(status);
   if (strcmp(shownMidiConnection, label) == 0) return;
   drawPlayerMidiFooter(label);
@@ -1609,6 +1621,17 @@ static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
   return true;
 }
 
+void tDispData::setMidiDevices(uint32_t devices) {
+  midiDevices = devices;
+  String names;
+  for (unsigned i = 0; const char* name = midi_device_name(devices, i); ++i) {
+    if (i) names += " / ";
+    names += name;
+  }
+  authorEn = names.isEmpty() ? "Generic MIDI data" : names.c_str();
+  authorJp = names.isEmpty() ? "汎用MIDIデータ" : names.c_str();
+}
+
 void PlayerWindow::updateDisp(tDispData data) {
   dispData.authorEn = data.authorEn;
   dispData.authorJp = data.authorJp;
@@ -1625,6 +1648,7 @@ void PlayerWindow::updateDisp(tDispData data) {
   dispData.trackJp = data.trackJp;
   dispData.type = data.type;
   dispData.compressed = data.compressed;
+  dispData.midiDevices = data.midiDevices;
   dispData.time = 0;
 
   if (disp.currentView == ViewMode::Player) {

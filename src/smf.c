@@ -1,4 +1,5 @@
 #include "smf.h"
+#include "midi_devices.h"
 
 #include <string.h>
 
@@ -100,6 +101,10 @@ static bool readMeta(smf_player_t* player, smf_track_t* track, SmfTitle* title, 
     track->cursor = NULL;
     return length == 0;
   }
+  // Only inspect short text, track, instrument and device names during initialization.
+  if (!title && !player->notesStarted && length <= 256 &&
+      (type == 0x01 || type == 0x03 || type == 0x04 || type == 0x09))
+    midi_read_names(&player->midiDevices, track->cursor, track->cursor + length);
   if (type == 0x03 && title != NULL) {
     const uint8_t* text = track->cursor;
     const uint8_t* end = memchr(text, 0, length);
@@ -153,6 +158,8 @@ static bool readSystemEvent(smf_player_t* player, smf_track_t* track, uint8_t st
   if (!readNextTick(track)) return false;
   if (exclusive && payloadEnd == end && !canFinishUnterminatedSysEx(track)) return false;
 
+  if (exclusive && !player->notesStarted)
+    midi_read_sysex(&player->midiDevices, data, payloadEnd - data);
   player->systemCursor = data;
   player->systemEnd = payloadEnd;
   player->systemExclusive = exclusive;
@@ -251,6 +258,7 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
       event->bytes[i + 1] = byte;
     }
     if (!readNextTick(next)) return SMF_INVALID;
+    if (type == 0x9 && event->bytes[2] != 0) player->notesStarted = true;
     return SMF_EVENT;
   }
 }

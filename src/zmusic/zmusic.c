@@ -8,6 +8,7 @@
  */
 
 #include "zmusic.h"
+#include "midi_devices.h"
 
 #include <limits.h>
 #include <string.h>
@@ -59,6 +60,7 @@ typedef struct {
   uint8_t levels[4];
   const uint8_t* voice;
   bool active, key_on, suppress_key_off, sync_lfo, has_voice, fm_pitch_active;
+  bool fm_pmod_active;  // p_pmod_flg is distinct from the p_pmod_sw setting.
   uint8_t note;
   uint8_t chord_notes[8], chord_count, chord_next, chord_delay, chord_wait;
   uint8_t midi_notes[8], midi_note_count, midi_maker, midi_device, midi_model;
@@ -151,7 +153,7 @@ static size_t zpd_name_length;
 static uint32_t tempo_base;
 static uint16_t tempo, timer_value;
 static bool uses_midi, has_midi_output;
-static unsigned midi_families, midi_names;
+static uint32_t midi_devices_found;
 static uint16_t whole_note_ticks;
 static bool explicit_tempo;
 static bool command_failed;
@@ -230,58 +232,6 @@ static void set_timer(uint16_t value) {
     tempo = (uint16_t)(tempo_base / divisor + (tempo_base % divisor != 0));
 }
 
-enum { MIDI_GS = 1, MIDI_LA = 2, MIDI_U220 = 4, MIDI_M1 = 8 };
-
-static const struct {
-  const char* name;
-  unsigned family;
-} midi_devices[] = {
-    {"SC-55mkII", MIDI_GS}, {"SC-55", MIDI_GS}, {"SC-88Pro", MIDI_GS},
-    {"SC-88", MIDI_GS}, {"MT-32", MIDI_LA}, {"CM-32L", MIDI_LA}, {"CM-64", MIDI_LA},
-    {"U-220", MIDI_U220}, {"Korg M1", MIDI_M1},
-};
-
-static bool ascii_word(uint8_t c) {
-  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-static uint8_t ascii_upper(uint8_t c) {
-  return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
-}
-
-static bool midi_name_matches(const uint8_t* text, const uint8_t* end, const char* name) {
-  for (; *name; ++name) {
-    if (*name == '-' && (text == end || *text != '-')) continue;
-    if (text == end || ascii_upper(*text++) != ascii_upper((uint8_t)*name)) return false;
-  }
-  return text == end || !ascii_word(*text);
-}
-
-static void read_midi_names(const uint8_t* text, const uint8_t* end) {
-  bool previous_word = false;
-  while (text < end) {
-    const uint8_t c = *text;
-    if (!previous_word && ascii_word(c)) {
-      for (unsigned i = 0; i < sizeof(midi_devices) / sizeof(midi_devices[0]); ++i) {
-        if (midi_name_matches(text, end, midi_devices[i].name)) midi_names |= 1u << i;
-      }
-    }
-    previous_word = ascii_word(c);
-    ++text;
-    if (text < end && ((c >= 0x81 && c <= 0x9f) || (c >= 0xe0 && c <= 0xfc))) ++text;
-  }
-}
-
-static void read_midi_model(uint8_t maker, uint8_t model) {
-  if (maker == 0x41) {  // Roland
-    if (model == 0x42) midi_families |= MIDI_GS;
-    else if (model == 0x16) midi_families |= MIDI_LA;
-    else if (model == 0x2b) midi_families |= MIDI_U220;
-  } else if (maker == 0x42 && model == 0x19) {  // Korg
-    midi_families |= MIDI_M1;
-  }
-}
-
 static void read_midi_data(const uint8_t* data, size_t size) {
   if (size) uses_midi = has_midi_output = true;
   size_t start = size;
@@ -289,7 +239,7 @@ static void read_midi_data(const uint8_t* data, size_t size) {
     if (data[i] == 0xf0) {
       start = i;
     } else if (data[i] == 0xf7) {
-      if (start < i && i - start >= 5) read_midi_model(data[start + 1], data[start + 3]);
+      if (start < i) midi_read_sysex(&midi_devices_found, data + start + 1, i - start - 1);
       start = size;
     } else if (data[i] >= 0x80 && data[i] < 0xf8) {
       start = size;
@@ -336,6 +286,25 @@ static bool take_sample_definition(Reader* reader, ZMusicSampleDefinition* defin
   return true;
 }
 
+static bool read_voice(Reader* reader, uint8_t command) {
+  const size_t voice_size = common_voice_size(reader, command);
+  const uint8_t* args = take(reader, 1 + voice_size);
+  if (!args || args[0] == 0 || args[0] > MAX_VOICES) return false;
+  uint8_t* voice = voices[args[0] - 1];
+  const uint8_t* params = args + 1;
+  if (command == 0x04) {
+    memcpy(voice, params, VOICE_SIZE);
+  } else {
+    voice[0] = (params[45] & 7) << 3 | (params[44] & 7);
+    voice[1] = params[46];
+    if (voice_size == VOICE_SIZE) memcpy(voice + 2, params + 48, 7);
+    else memset(voice + 2, 0, 7);
+    voice[9] = params[47];
+    memcpy(voice + 11, params, 44);
+  }
+  return true;
+}
+
 static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t* comment_length,
                                  bool* has_voices, bool* has_samples) {
   for (;;) {
@@ -347,22 +316,8 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         return (reader->cursor % 2 == 0) || take(reader, 1);
       case 0x04:
       case 0x1b: {
-        const size_t voice_size = common_voice_size(reader, *command);
-        args = take(reader, 1 + voice_size);
-        if (!args || args[0] == 0 || args[0] > MAX_VOICES) return false;
+        if (!read_voice(reader, *command)) return false;
         *has_voices = true;
-        uint8_t* voice = voices[args[0] - 1];
-        const uint8_t* params = args + 1;
-        if (*command == 0x04) {
-          memcpy(voice, params, VOICE_SIZE);
-        } else {
-          voice[0] = (params[45] & 7) << 3 | (params[44] & 7);
-          voice[1] = params[46];
-          if (voice_size == VOICE_SIZE) memcpy(voice + 2, params + 48, 7);
-          else memset(voice + 2, 0, 7);
-          voice[9] = params[47];
-          memcpy(voice + 11, params, 44);
-        }
         break;
       }
       case 0x05:
@@ -423,9 +378,9 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
         }
         if (*command == 0x62 && start != end) {
           uses_midi = has_midi_output = true;
-          read_midi_names(start, end);
+          midi_read_names(&midi_devices_found, start, end);
         }
-        if (*command == 0x7f) read_midi_names(start, end);
+        if (*command == 0x7f) midi_read_names(&midi_devices_found, start, end);
         if (*command == 0x7f && !*comment) {
           while (start < end && *start <= ' ') ++start;
           if (start < end) {
@@ -445,7 +400,7 @@ static bool read_common_commands(Reader* reader, const uint8_t** comment, size_t
 
 static bool next_common_reference(const uint8_t* data, size_t length, size_t* cursor,
                                   ZMusicSampleDefinition* definition,
-                                  const uint8_t** payload, size_t* midi_size, bool* midi_dump) {
+                                  const uint8_t** payload, size_t* midi_size, bool* midi_dump, bool import_voices) {
   if (!data) {
     data = song;
     length = common_end;
@@ -499,7 +454,11 @@ static bool next_common_reference(const uint8_t* data, size_t length, size_t* cu
         }
         break;
       }
-      case 0x04: case 0x1b: if (!take(&reader, 1 + common_voice_size(&reader, command))) return false; break;
+      case 0x04: case 0x1b:
+        if (import_voices) {
+          if (!read_voice(&reader, command)) return false;
+        } else if (!take(&reader, 1 + common_voice_size(&reader, command))) return false;
+        break;
       case 0x05: if (!take(&reader, 2)) return false; break;
       case 0x15: if (!take(&reader, 1)) return false; break;
       case 0x42: if (!take(&reader, 5)) return false; break;
@@ -520,7 +479,7 @@ static bool next_common_reference(const uint8_t* data, size_t length, size_t* cu
 
 bool zmusic_next_pcm_record(const uint8_t* data, size_t length, size_t* cursor,
                             ZMusicSampleDefinition* definition, const uint8_t** list) {
-  return next_common_reference(data, length, cursor, definition, list, NULL, NULL);
+  return next_common_reference(data, length, cursor, definition, list, NULL, NULL, false);
 }
 
 bool zmusic_next_sample_definition(size_t* cursor, ZMusicSampleDefinition* definition) {
@@ -565,6 +524,12 @@ static bool valid_sound_effect(const uint8_t* data, size_t size, const size_t* s
 
 ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput callbacks,
                             void* workspace, size_t workspace_size) {
+  return zmusic_load_with_bank(data, size, callbacks, workspace, workspace_size, NULL, 0);
+}
+
+ZMusicLoadResult zmusic_load_with_bank(const uint8_t* data, size_t size, ZMusicOutput callbacks,
+                                       void* workspace, size_t workspace_size,
+                                       const uint8_t* bank, size_t bank_size) {
   track_count = 0;
   common_end = 0;
   command_failed = false;
@@ -572,7 +537,7 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   song_comment_length = 0;
   uses_midi = has_midi_output = false;
   midi_output = NULL;
-  midi_families = midi_names = 0;
+  midi_devices_found = 0;
   zpd_name = NULL;
   zpd_name_length = 0;
   sample_files = NULL;
@@ -601,6 +566,12 @@ ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput call
   Reader reader = {data, has_header ? 8 : 0, size};
   // 効果音データを単体で開いた場合も、未定義の音色番号には既定音色を使う。
   for (unsigned i = 0; i < MAX_VOICES; ++i) memcpy(voices[i], default_voice, VOICE_SIZE);
+  // Import only FM voices before applying the song's own common commands.
+  if (has_header && bank) {
+    size_t cursor = 0;
+    const uint8_t* unused;
+    next_common_reference(bank, bank_size, &cursor, NULL, &unused, NULL, NULL, true);
+  }
   tempo_base = 78125;  // 4 MHz、全音符192 tick
   whole_note_ticks = 192;
   explicit_tempo = false;
@@ -721,7 +692,7 @@ void zmusic_send_midi_setup(ZMusicMidiDump send_dump) {
   size_t cursor = 0, size;
   bool dump;
   const uint8_t* data;
-  while (next_common_reference(NULL, 0, &cursor, NULL, &data, &size, &dump)) {
+  while (next_common_reference(NULL, 0, &cursor, NULL, &data, &size, &dump, false)) {
     if (dump) {
       if (send_dump && size) send_dump(data, size);
     } else if (size) {
@@ -746,19 +717,7 @@ void zmusic_send_midi_setup(ZMusicMidiDump send_dump) {
 }
 
 const char* zmusic_midi_device_name(unsigned index) {
-  if (!uses_midi) return NULL;
-  unsigned families = midi_families;
-  for (unsigned i = 0; i < sizeof(midi_devices) / sizeof(midi_devices[0]); ++i) {
-    if (!(midi_names & (1u << i))) continue;
-    families &= ~midi_devices[i].family;
-    if (index-- == 0) return midi_devices[i].name;
-  }
-  // SysEx のモデル ID が共通の機種はシリーズ名で表示する。
-  if ((families & MIDI_GS) && index-- == 0) return "SC-55系 (GS)";
-  if ((families & MIDI_LA) && index-- == 0) return "MT-32系";
-  if ((families & MIDI_U220) && index-- == 0) return "U-220系";
-  if ((families & MIDI_M1) && index-- == 0) return "Korg M1系";
-  return NULL;
+  return uses_midi ? midi_device_name(midi_devices_found, index) : NULL;
 }
 
 const uint8_t* zmusic_zpd_name(size_t* length) {
@@ -775,7 +734,10 @@ bool zmusic_enable_pcm(ZMusicPcmOutput callback, ZMusicPcmVolume set_volume,
   pcm_output = callback;
   pcm_volume = set_volume;
   pcm_playing = is_playing;
-  if (!callback) return false;
+  return callback && zmusic_has_pcm_track();
+}
+
+bool zmusic_has_pcm_track(void) {
   for (unsigned i = 0; i < track_count; ++i) {
     if (is_pcm_channel(tracks[i].channel)) return true;
   }
@@ -836,7 +798,7 @@ static unsigned command_args(uint8_t command) {
     case 0xd1: case 0xd2: case 0xd6: case 0xe8:
       return 4;
     case 0xfe: return 5;
-    case 0xe3: return 8;
+    case 0xba: case 0xe3: return 8;
     case 0xef: return 9;
     case 0xe0: case 0xe1: return 11;
     case 0xe2: return 13;
@@ -881,7 +843,7 @@ static bool read_track_midi(Reader reader, bool* midi_events) {
       if (length) *midi_events = true;
     } else if (command == 0xeb) {
       uses_midi = true;
-      read_midi_model(args[0], args[2]);
+      midi_read_model(&midi_devices_found, args[0], args[2]);
     } else if (command == 0xea || (command == 0xa3 && is_midi_channel(args[0]))) {
       *midi_events = true;
     }
@@ -1117,7 +1079,7 @@ static void start_fade(Track* track, int speed, uint8_t fm_fade_in_gain) {
     update_pcm_volume(track);
   } else {
     track->fade_gain = speed < 0 ? fm_fade_in_gain : 127;
-    if (track->has_voice) write_volume(track);
+    if (speed <= 0 && track->has_voice) write_volume(track);
   }
 }
 
@@ -1265,6 +1227,11 @@ static int pitch_sequence_depth(const PitchSequence* sequence) {
   return signed_word(sequence->data + 1 + sequence->index * 2);
 }
 
+static unsigned pitch_fraction(int depth, unsigned speed) {
+  const unsigned remainder = (depth < 0 ? -depth : depth) % speed;
+  return (remainder * 256 + speed - 1) / speed;
+}
+
 static void set_pitch_sequence_depth(Track* track, int depth, bool first) {
   PitchSequence* sequence = &track->pitch_sequence;
   const bool triangle = track->modulation_wave == 2;
@@ -1277,8 +1244,7 @@ static void set_pitch_sequence_depth(Track* track, int depth, bool first) {
   }
 
   sequence->step = depth / (int)speed;
-  const unsigned remainder = (depth < 0 ? -depth : depth) % speed;
-  sequence->fraction = (remainder * 256 + speed - 1) / speed;
+  sequence->fraction = pitch_fraction(depth, speed);
   sequence->remainder = 0;
   sequence->direction = (first ? sequence->step : depth) < 0 ? -1 : 1;
 }
@@ -1484,6 +1450,12 @@ static void start_midi_note(Track* track, uint8_t note, bool tied, bool keep_not
   if (!tied || !midi_note_is_on(track, note)) midi_note_on(track, note, midi_note_velocity(track));
 }
 
+// Count the FM note-on tick as the first delay tick.
+// Keep the encoded delay for bend slope calculations and subsequent notes.
+static uint16_t fm_effect_wait(uint16_t delay) {
+  return delay ? delay - 1 : 0;
+}
+
 static void start_note(Track* track, uint8_t note, bool tied) {
   if (track->channel >= FM_CHANNELS) return;
   if (track->zero_length_chord) {
@@ -1505,13 +1477,15 @@ static void start_note(Track* track, uint8_t note, bool tied) {
   release_chord(track);
   if (!tied) {
     if (!track->suppress_key_off) key_off(track);
-    if (!track->modulation_hold) {
+    // fm_pmod leaves the saved delay untouched while modulation is off.
+    // A new depth on a tied note resumes that countdown (case_fm_tie).
+    if (track->modulation_enabled && !track->modulation_hold) {
       track->modulation_phase = 0;
-      track->modulation_wait = track->modulation_delay;
+      track->modulation_wait = fm_effect_wait(track->modulation_delay);
     }
     if (!track->am_hold) {
       track->am_phase = 0;
-      track->am_wait = track->am_delay;
+      track->am_wait = fm_effect_wait(track->am_delay);
       if (track->am_enabled && !track->am_sequence.data && track->am_wave < FIRST_USER_WAVE) {
         set_am_depth(track, (uint8_t)track->am_depth);
         track->am_level = track->am_wait ? 0 : track->am_sequence.level;
@@ -1553,12 +1527,17 @@ static void start_note(Track* track, uint8_t note, bool tied) {
     }
     apply_aftertouch(track);
   }
+  // Preserve the current vibrato pitch across a same-note tie.
+  const bool keep_pitch = tied && track->note == note &&
+                          track->modulation_enabled && !track->pitch_sequence.data &&
+                          !track->bend_slide;
   track->note = note;
   track->fm_pitch_active = true;
+  track->fm_pmod_active = track->modulation_enabled;
   const int initial_modulation = track->modulation_enabled && track->pitch_sequence.data &&
                                  track->modulation_wave < FIRST_USER_WAVE ?
                                  track->pitch_sequence.level : 0;
-  write_pitch(track, initial_modulation);
+  if (!keep_pitch) write_pitch(track, initial_modulation);
   if (!tied && track->am_enabled && !track->am_hold &&
       !track->am_sequence.data && track->am_wave < FIRST_USER_WAVE) {
     write_volume_mask(track, track->am_wait ? 0x0f : track->am_mask);
@@ -1819,7 +1798,8 @@ static void start_bend(Track* track) {
   const int ticks = track->step - track->bend_delay;
   const int delta = track->bend_delta;
   const int remainder = (delta < 0 ? -delta : delta) % ticks;
-  track->slide_delay = track->bend_delay;
+  track->slide_delay = track->channel < FM_CHANNELS ? fm_effect_wait(track->bend_delay)
+                                                    : track->bend_delay;
   track->slide_step = delta / ticks;
   track->slide_fraction = (remainder * 256 + ticks - 1) / ticks;
   track->slide_remainder = 0;
@@ -1829,10 +1809,11 @@ static void start_bend(Track* track) {
 
 static void set_aftertouch_enabled(Track* track, bool enabled) {
   track->aftertouch_enabled = track->aftertouch_pending = enabled;
+  // aftcsw / switch set p_vset_flg for the next FM key-on.
+  if (track->channel < FM_CHANNELS) track->reset_levels = !enabled;
   if (!enabled) {
     track->aftertouch_wait = 0;
     track->aftertouch_level = 0xff;
-    if (track->has_voice) write_volume(track);
   }
 }
 
@@ -1949,6 +1930,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
     track->bend_slide = false;
     if (command == 0xe0) {
       track->slide_delay = be16(args + 5);
+      if (track->channel < FM_CHANNELS) track->slide_delay = fm_effect_wait(track->slide_delay);
       track->slide_step = signed_word(args + 7);
       track->slide_fraction = args[9];
       track->slide_remainder = 0;
@@ -2098,6 +2080,7 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
         track->midi_modulation = 0;
         track->channel = channel;
         track->fm_pitch_active = false;
+        track->fm_pmod_active = false;
         for (unsigned i = 0; i < track_count; ++i) {
           if (tracks[i].channel != channel) continue;
           track->attenuation = tracks[i].attenuation;
@@ -2283,8 +2266,9 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       args = take(reader, 1);
       if (!args) return false;
       track->modulation_enabled = args[0] != 0;
+      track->fm_pmod_active = false;
       track->modulation_phase = 0;
-      track->modulation_wait = track->modulation_delay;
+      track->modulation_wait = midi ? track->modulation_delay : fm_effect_wait(track->modulation_delay);
       if (midi && !track->modulation_enabled) write_midi_modulation(track, 0);
       if (!track->modulation_enabled && (midi ||
           (track->channel < FM_CHANNELS && track->key_on && key_owner[track->channel] == track)))
@@ -2377,19 +2361,35 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       if (!args) return false;
       track->midi_bend_tie = args[0] != 0;
       return true;
-    case 0xc7:
-      args = take(reader, 1);
+    case 0xba: case 0xc7: {
+      // mml_switch / switch: SION2's older $BA stores one byte per flag
+      // (rsk_plus9), while $C7 packs the same switches into a bit mask.
+      args = take(reader, command == 0xba ? 8 : 1);
       if (!args) return false;
-      track->modulation_enabled = (args[0] & 1) != 0;
-      track->am_enabled = (args[0] & 2) != 0;
-      track->bend_enabled = (args[0] & 4) != 0;
-      if (!track->am_enabled) track->am_level = 0;
+      unsigned switches = args[0];
+      if (command == 0xba) {
+        switches = 0;
+        for (unsigned bit = 0; bit < 4; ++bit)
+          if (args[bit]) switches |= 1u << bit;
+      }
+      track->modulation_enabled = (switches & 1) != 0;
+      if (track->channel < FM_CHANNELS && !track->modulation_enabled) {
+        track->fm_pmod_active = false;
+        track->modulation_wait = fm_effect_wait(track->modulation_delay);
+      }
+      track->am_enabled = (switches & 2) != 0;
+      track->bend_enabled = (switches & 4) != 0;
+      if (!track->am_enabled) {
+        track->am_level = 0;
+        track->am_wait = track->am_delay;
+      }
       if (midi && !track->modulation_enabled) {
         write_midi_modulation(track, 0);
         write_pitch(track, 0);
       }
-      set_aftertouch_enabled(track, (args[0] & 8) != 0);
+      set_aftertouch_enabled(track, (switches & 8) != 0);
       return true;
+    }
     case 0xcc: {
       args = take(reader, 1);
       if (!args) return false;
@@ -2476,8 +2476,17 @@ static bool play_command(Track* track, Reader* reader, uint8_t command) {
       if (!args) return false;
       track->modulation_depth = signed_word(args);
       track->modulation_enabled = track->modulation_depth != 0;
-      track->pitch_sequence = (PitchSequence){0};
-      track->modulation_phase = 0;
+      // soft_pmd prepares the new depth. Keep the current FM triangle
+      // running through a rest until calc_param starts the next note.
+      if (midi || !track->fm_pmod_active || track->gate || track->pitch_sequence.data ||
+          track->modulation_wave != 2) {
+        track->pitch_sequence = (PitchSequence){0};
+        track->modulation_phase = 0;
+      } else {
+        // calc_pmd replaces p_pmod_rvs immediately, but not p_pmod_step2.
+        track->pitch_sequence.fraction = pitch_fraction(track->modulation_depth,
+                                                       track->modulation_speed);
+      }
       return true;
     case 0xe8: {
       args = take(reader, 4);
@@ -2607,15 +2616,25 @@ static bool advance_fade(Track* track, uint16_t* midi_fade_channels) {
     return fading_in;
   }
 
-  const uint8_t previous_volume = pcm ? pcm_volume_index(track) : 0;
-  track->fade_gain += track->fade_direction;
-  if (track->fade_gain == 128) track->fade_direction = 0;
   if (pcm) {
+    const uint8_t previous_volume = pcm_volume_index(track);
+    track->fade_gain += track->fade_direction;
+    if (track->fade_gain == 128) track->fade_direction = 0;
     if (previous_volume != pcm_volume_index(track)) update_pcm_volume(track);
-  } else if (track->has_voice) {
-    write_volume(track);
+    if (track->fade_gain) return true;
+  } else {
+    // interrupt.s fo_0 / fmfo0: output the current level before stepping it.
+    const unsigned attenuation = 127 - (((127 - track->attenuation) * track->fade_gain) >> 7);
+    if (track->has_voice) write_volume(track);
+    if (track->fade_direction > 0) {
+      if (track->fade_gain == 128) track->fade_direction = 0;
+      else ++track->fade_gain;
+      return true;
+    }
+    --track->fade_gain;
+    if (attenuation <= 80) return true;
   }
-  if (track->fade_gain) return true;
+  track->fade_direction = 0;
   key_off(track);
   track->active = false;
   return false;
@@ -2632,7 +2651,7 @@ static void advance_track(Track* track, uint16_t* midi_fade_channels) {
                   voice_owner[track->channel] == track && !track->damper;
   // port_ope も次の音符を読む前に最終ステップまで進める。
   const bool fmPitch = fm && (track->slide_direction ||
-      (track->modulation_enabled && !track->pitch_sequence.data &&
+      (track->fm_pmod_active && track->modulation_enabled && !track->pitch_sequence.data &&
        (track->modulation_wave == 1 || track->modulation_wave == 2)));
   const bool fmAm = fm && track->am_enabled && !track->am_sequence.data &&
                     track->am_wave < FIRST_USER_WAVE;

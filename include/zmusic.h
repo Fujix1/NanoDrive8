@@ -28,6 +28,9 @@ typedef struct {
 } ZMusicOutput;
 
 size_t zmusic_workspace_size(void);
+ZMusicLoadResult zmusic_load_with_bank(const uint8_t* data, size_t size, ZMusicOutput output,
+                                       void* workspace, size_t workspace_size,
+                                       const uint8_t* bank, size_t bank_size);
 // workspace は曲データと重ならず、再生終了まで有効な malloc 相当の整列領域。
 ZMusicLoadResult zmusic_load(const uint8_t* data, size_t size, ZMusicOutput output,
                             void* workspace, size_t workspace_size);
@@ -58,6 +61,7 @@ typedef bool (*ZMusicPcmOutput)(uint8_t channel, int sample, uint8_t mode,
                                uint8_t volume, uint8_t pan);
 typedef void (*ZMusicPcmVolume)(uint8_t channel, uint8_t volume);
 typedef bool (*ZMusicPcmPlaying)(uint8_t channel);
+bool zmusic_has_pcm_track(void);
 bool zmusic_enable_pcm(ZMusicPcmOutput output, ZMusicPcmVolume set_volume,
                        ZMusicPcmPlaying is_playing);
 
@@ -82,7 +86,7 @@ bool zmusic_command_error(size_t* offset, uint8_t* command);
 }
 
 class String;
-ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size);
+ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size, const String& folder, const String& filename);
 String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd);
 void setZMusicMidiDelayMs(uint32_t delayMs);
 bool prepareZMusicMidi(const String& folder);

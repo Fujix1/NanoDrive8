@@ -21,6 +21,7 @@ uint64_t nextTick;
 std::atomic<uint32_t> elapsedSeconds{0};
 std::atomic<uint32_t> tempoBpm{0};
 void* workspace;
+bool neiroLoaded;
 String midiFolder;
 uint32_t midiConnection;
 bool watchMidiConnection;
@@ -267,6 +268,54 @@ String pcmFilename(const uint8_t* reference, size_t length) {
 
 String pcmPath(const String& folder, const String& name) {
   return name.startsWith("/") ? name : folder + (folder == "/" ? "" : "/") + name;
+}
+
+// SION2 starts Z-MUSIC with -sneiro.zms before loading individual songs.
+using VoiceBuffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
+struct VoiceBank {
+  VoiceBuffer data{nullptr, heap_caps_free};
+  String path;
+  size_t sourceSize = 0;
+  time_t date = 0;
+  size_t size = 0;
+};
+
+const VoiceBank* loadNeiro(const String& folder) {
+  static VoiceBank cache;
+  const String path = pcmPath(folder, "NEIRO.ZMS");
+  if (!SD.exists(path)) {
+    cache = VoiceBank{};
+    return nullptr;
+  }
+  File file = SD.open(path);
+  if (!file || file.isDirectory()) return nullptr;
+  const size_t size = file.size();
+  const time_t date = file.getLastWrite();
+  if (cache.data && cache.path == path && cache.sourceSize == size && cache.date == date)
+    return &cache;
+  cache = VoiceBank{};
+  if (!size || size > MAX_ZMD_SIZE) return nullptr;
+  constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  VoiceBuffer source(static_cast<uint8_t*>(heap_caps_malloc(size, caps)), heap_caps_free);
+  if (!source || file.read(source.get(), size) != size) return nullptr;
+  file.close();
+  unsigned line;
+  const char* error;
+  const size_t capacity = compileZms(source.get(), size, nullptr, MAX_ZMD_SIZE, line, error);
+  if (capacity) {
+    cache.data.reset(static_cast<uint8_t*>(heap_caps_malloc(capacity, caps)));
+    if (!cache.data) return nullptr;
+    cache.size = compileZms(source.get(), size, cache.data.get(), capacity, line, error);
+  }
+  if (!cache.size) {
+    Serial.printf("Z-MUSIC: %s:%u: %s\n", path.c_str(), line, error);
+    cache = VoiceBank{};
+    return nullptr;
+  }
+  cache.path = path;
+  cache.sourceSize = size;
+  cache.date = date;
+  return &cache;
 }
 
 String findPcmList(const String& folder, const String& base, const char* firstExtension,
@@ -722,7 +771,8 @@ void finishSong() {
 }
 }  // namespace
 
-ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
+ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size, const String& folder,
+                              const String& filename) {
   midiInterrupted.store(false);
   resetLocalOutput();
   firstTick = nextTick = 0;
@@ -732,7 +782,13 @@ ZMusicLoadResult prepareZMusic(const uint8_t* data, size_t size) {
   pcmPan = PAN_CENTER;
   const size_t workspaceSize = zmusic_workspace_size();
   if (!workspace) workspace = heap_caps_malloc(workspaceSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  const ZMusicLoadResult result = zmusic_load(data, size, {writeOpm, showNote}, workspace, workspaceSize);
+  const VoiceBank* bank = zmusic_has_zmd_header(data, size) && !filename.equalsIgnoreCase("NEIRO.ZMS")
+                              ? loadNeiro(folder) : nullptr;
+  neiroLoaded = bank != nullptr;
+  if (bank) Serial.printf("Z-MUSIC FM bank: %s\n", bank->path.c_str());
+  const ZMusicLoadResult result = zmusic_load_with_bank(
+      data, size, {writeOpm, showNote}, workspace, workspaceSize,
+      bank ? bank->data.get() : nullptr, bank ? bank->size : 0);
   tempoBpm.store(result == ZMUSIC_INVALID ? 0 : zmusic_tempo_bpm(), std::memory_order_relaxed);
   return result;
 }
@@ -803,6 +859,21 @@ String prepareZMusicPcm(const String& folder, bool& playable, bool& hlzd) {
     }
   }
 
+  // SION2's AUTOEXEC.BAT preloads -Bsion2.zpd alongside -sneiro.zms.
+  // Explicit sample definitions and lists take precedence over this fallback.
+  if (!reference && neiroLoaded && zmusic_has_pcm_track()) {
+    size_t cursor = 0;
+    ZMusicSampleDefinition definition;
+    const uint8_t* list;
+    if (!zmusic_next_pcm_record(nullptr, 0, &cursor, &definition, &list)) {
+      const String path = pcmPath(folder, "SION2.ZPD");
+      if (SD.exists(path)) {
+        hasData = loadZpd(path);
+        hlzd = hasData && zpdCache->hlzd;
+        label = hasData ? "SION2.ZPD" : "SION2.ZPD (load error)";
+      }
+    }
+  }
   SampleImport samples(label, reference, hasData);
   if (!blockListPath.isEmpty()) {
     const int slash = blockListPath.lastIndexOf('/');

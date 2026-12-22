@@ -52,6 +52,7 @@ typedef struct {
   bool outputReady;
   bool quickTime;
   char title[OTG_TITLE_CAPACITY];
+  uint32_t midiDevices;
 } otg_status_t;
 
 // Call otg_close_file() before the player reuses the supplied file buffer.

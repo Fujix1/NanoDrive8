@@ -1143,6 +1143,7 @@ otg_status_t otg_get_status(void) {
   if (lock == NULL) return (otg_status_t){.state = OTG_STATE_STARTING};
   otg_status_t snapshot = midi.status;
   snapshot.fileError = midi.fileError;
+  snapshot.midiDevices = midi.player.midiDevices;
   snapshot.outputReady = midi.outputReady;
   memcpy(snapshot.title, midi.title, sizeof(snapshot.title));
   snapshot.trackNumber = midi.trackNumber;

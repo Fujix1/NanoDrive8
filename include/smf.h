@@ -26,6 +26,8 @@ typedef struct {
   const uint8_t* systemEnd;
   bool systemExclusive;
   bool systemStart;
+  bool notesStarted;
+  uint32_t midiDevices;
 } smf_player_t;
 
 typedef struct {

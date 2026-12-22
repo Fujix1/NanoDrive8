@@ -1509,12 +1509,13 @@ bool NDFile::openFile(String path) {
       const String filename(currentNode->name);
       const String title = status.title[0] ? String(status.title) : filename;
       const String folder = fileTree.getFullPath(currentNode->parent);
-      const char* detail = status.quickTime ? "QuickTime MIDI" : "";
       const bool failed = result != ESP_OK;
-      playerWindow.updateDisp({title, title, filename, filename, folder, folder,
-                               failed ? "MIDI Load Error" : detail,
-                               failed ? "MIDI 読み込みエラー" : detail, "", "--", "--",
-                               FORMAT_LABEL[(int)FileFormat::SMF], 0, number, count, false});
+      tDispData display = {title, title, filename, filename, folder, folder,
+                           "MIDI Load Error", "MIDI 読み込みエラー",
+                           !failed && status.quickTime ? "QuickTime MIDI" : "", "--", "--",
+                           FORMAT_LABEL[(int)FileFormat::SMF], 0, number, count, false};
+      if (!failed) display.setMidiDevices(status.midiDevices);
+      playerWindow.updateDisp(display);
       if (!failed && outputReadyAtSelection && status.outputReady) {
         ND::isPaused = ndConfig.get(CFG_PAUSE) != HOLD_NONE;
         if (ND::isPaused && ndConfig.get(CFG_PAUSE) == HOLD_3SEC)
@@ -1543,13 +1544,13 @@ bool NDFile::openFile(String path) {
       ND::setX68kClocks();
       ND::resetX68kSound();
       nju72342.panSetPan(PAN_CENTER);
-      const ZMusicLoadResult result = prepareZMusic(data, size);
+      const String folder = fileTree.getFullPath(currentNode->parent);
+      const ZMusicLoadResult result = prepareZMusic(data, size, folder, currentNode->name);
       if (result == ZMUSIC_INVALID) {
         showError("ERROR: Invalid or unsupported ZMD2 data.\n" + path);
         break;
       }
       bool playable = result == ZMUSIC_READY;
-      const String folder = fileTree.getFullPath(currentNode->parent);
       bool zpdHlzd = false;
       const String sampleFile = result == ZMUSIC_TIMING_DATA
                                     ? String()
