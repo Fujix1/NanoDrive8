@@ -11,7 +11,6 @@ NanoDrive 8 is an MDX/VGM music player powered by an ESP32-S3 microcontroller. Y
 
 From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supported.
 
-
 ### ハードウェア構成 / Hardware
 
 - FM 音源 / FM Sound Chip: YM2151
@@ -27,6 +26,7 @@ From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supporte
 - ZMS v2: 256KB
 - ZMD v2: 256KB
 - ZPD: 1.2MB (これより大きいものは missing と表示されます)
+- MID: 256KB
 
 ### 設定オプション
 
@@ -48,7 +48,13 @@ From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supporte
 | キーオン色 | ビジュアル表示のキーボードのキーオン色を指定します |
 | キー割り当て | キーの割当を変更します<br>セット1: 表示切り替え、ブラウザ、メニュー<br>セット2: 次ディレクトリ、ブラウザ、メニュー |
 | 画面方向 * | ビジュアル表示の向きを左向き右向きから選びます。要再起動 |
+| MIDI遅延補正 | MIDI送信時のずれを補正します |
+| MIDI出力 | マルティティンバーの出力を切り替えます。自動にすると2つのMIDI系統があるときは両方に配信します |
 
+### キー組み合わせ操作
+
+``FUNC``キーを押しながら、エンコーダーを回すとディレクトリ単位の移動ができます。
+``FUNC``キー＋``SUB``キーまたは``OK``キーでそのディレクトリの音量を補正できます。補正値は `setting.json` に保存されます。
 
 ### フォルダごとの音量
 
@@ -137,6 +143,22 @@ Outside X68000 CZ-600CE コントロール回路図より導出
 
 ファームウェアv1.1より、Z-MUSIC Version 2 の .ZMS, .ZMD, .PDZ の再生をサポートしました。
 設定画面でモードを"MIDIモード"にすると NanoDrive 8はUSBホスト（親機）として動作します。USB OTG 分岐ケーブルを使用し外部 MIDI 音源を接続すると、MIDI対応Z-MUSICファイル、スタンダードMIDIの.midファイルの再生が有効になります。
+
+## 外部 MIDI 機器の使用について
+
+USB-OTG ケーブルを使用し、ND8をMIDIモードに設定します。MIDI機器のインタフェースに応じて、USB-MIDI 変換器などを使用してください。中華の謎変換器は処理が遅く動作しません。
+USB-OTG ケーブルによっては動作しないものがあるようです。
+
+### 動作確認がとれた USB-OTG ケーブル
+
+- SinLoon 100W PD充電対応 2 in 1 Type-Cオス-USB-Aメス変換ケーブル https://www.amazon.co.jp/dp/B0F53Y92H2
+- USB C OTG ケーブル電話アダプター 2 in 1 タイプ https://ja.aliexpress.com/item/1005006878883413.html
+
+
+### 動作しない USB-OTG ケーブル
+
+- Easi-Cable OTGケーブル https://www.amazon.co.jp/dp/B00X3MUBZG
+
 
 
 ## FAQ
