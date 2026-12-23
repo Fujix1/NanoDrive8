@@ -19,6 +19,8 @@ enum class KeyRepeatState : u8_t { Idle, Waiting, Repeating };
 static volatile KeyRepeatState keyRepeatState = KeyRepeatState::Idle;
 static volatile int activeKey = -1;
 static std::atomic<ViewMode> btn00PressedView{ViewMode::Serial};
+static portMUX_TYPE btn00Mux = portMUX_INITIALIZER_UNLOCKED;
+static bool btn00UsedAsModifier = false;
 static std::atomic<ViewMode> btn00PendingView{ViewMode::Serial};
 static QueueHandle_t volumeStepQueue = nullptr;
 static event queuedEvents[2];
@@ -235,11 +237,22 @@ static void dispatchEncoderStep(int8_t direction) {
   encoderHasAlternatePath = false;
   encoderDirty = false;
 
-  switch (disp.currentView) {
+  const ViewMode view = disp.currentView;
+  switch (view) {
     case ViewMode::Player:
     case ViewMode::Visual:
       if (ND::currentMode != MODE_SERIAL) {
-        ndFile.filePlay(direction > 0 ? 1 : -1);
+        const int step = direction > 0 ? 1 : -1;
+        // キーを離す処理と競合して FUNC 単独操作も発生するのを防ぐ。
+        portENTER_CRITICAL(&btn00Mux);
+        const bool changeDir = btn00PressedView.load() == view;
+        if (changeDir) btn00UsedAsModifier = true;
+        portEXIT_CRITICAL(&btn00Mux);
+        if (changeDir) {
+          ndFile.dirPlay(step);
+        } else {
+          ndFile.filePlay(step);
+        }
       }
       break;
     case ViewMode::Config:
@@ -455,7 +468,6 @@ void IRAM_ATTR TCA8418_irq(void*) {
 // TCA8418 割り込み実処理
 void tcaTask(void* arg) {
   tcaTaskHandle = xTaskGetCurrentTaskHandle();
-  bool btn00UsedForVolume = false;
   ViewMode midiPressedView = ViewMode::Serial;
   uint32_t midiKeyPressedAt = 0;
   int midiPressedKey = -1;
@@ -499,14 +511,19 @@ void tcaTask(void* arg) {
         if (key == btn00) {
           const ViewMode view = disp.currentView;
           if (k & 0x80) {
+            portENTER_CRITICAL(&btn00Mux);
+            btn00UsedAsModifier = false;
             btn00PressedView.store(view);
-            btn00UsedForVolume = false;
+            portEXIT_CRITICAL(&btn00Mux);
             if (isBtn00RepeatView(view)) onKeyDown(key);
           } else {
+            portENTER_CRITICAL(&btn00Mux);
             const ViewMode pressedView = btn00PressedView.exchange(ViewMode::Serial);
+            const bool usedAsModifier = btn00UsedAsModifier;
+            portEXIT_CRITICAL(&btn00Mux);
             if (isBtn00RepeatView(pressedView)) {
               onKeyUp(key);
-            } else if (!btn00UsedForVolume && pressedView == view && isPlaybackView(view)) {
+            } else if (!usedAsModifier && pressedView == view && isPlaybackView(view)) {
               btn00PendingView.store(view);
             }
           }
@@ -515,7 +532,9 @@ void tcaTask(void* arg) {
             const ViewMode view = disp.currentView;
             if (ND::currentMode != MODE_SERIAL && isPlaybackView(view) &&
                 btn00PressedView.load() == view) {
-              btn00UsedForVolume = true;
+              portENTER_CRITICAL(&btn00Mux);
+              btn00UsedAsModifier = true;
+              portEXIT_CRITICAL(&btn00Mux);
               const int8_t step = key == btn10 ? -1 : 1;
               if (volumeStepQueue != nullptr) xQueueSend(volumeStepQueue, &step, 0);
             } else {

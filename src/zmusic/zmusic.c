@@ -171,8 +171,7 @@ static bool is_pcm_channel(unsigned channel) {
 bool zmusic_has_zmd_header(const uint8_t* data, size_t size) {
   static const uint8_t id[] = {0x10, 'Z', 'm', 'u', 'S', 'i', 'C'};
   return data && size >= sizeof(id) + 1 && memcmp(data, id, sizeof(id)) == 0 &&
-         (data[sizeof(id)] == 0x10 || data[sizeof(id)] == 0x11 ||
-          data[sizeof(id)] == 0x15 || (data[sizeof(id)] & 0xf0) == 0x20);
+         data[sizeof(id)] >= 0x10 && data[sizeof(id)] < 0x30;
 }
 
 static size_t common_voice_size(const Reader* reader, uint8_t command) {

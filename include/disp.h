@@ -72,7 +72,7 @@ typedef struct {
   int64_t time;
   u32_t no, maxFiles;
   bool compressed;
-  uint32_t midiDevices;
+  bool usesBothPorts;
   void setMidiDevices(uint32_t devices);
 } tDispData;
 
@@ -333,6 +333,8 @@ extern CFGWindow cfgWindow;
 class VisualWindow {
  private:
   boolean drawKeyboard(LGFX_Sprite& sprite, t_device device, const NoteInfo* notes);
+  void updateMidi();
+  void updateMeters(const tPan* panSnapshot, const u8_t* levelSnapshot, const u8_t* noteSnapshot);
   boolean drawPan(u8_t trackNo, tPan pan);
   boolean drawLevel(u8_t trackNo, u8_t level, u8_t peakLevel);
   boolean drawNote(u8_t trackNo, u8_t noteNo);

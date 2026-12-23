@@ -34,17 +34,19 @@ typedef struct {
   const uint8_t* data;
   size_t size;
   bool quickTime;
+  bool usesBothPorts;
+  uint32_t midiDevices;
   char title[OTG_TITLE_CAPACITY];
 } MidiFile;
 
-enum { MIDI_CHANNELS = 16 };
+enum { MIDI_CHANNELS = 16, OUTPUT_CHANNELS = 2 * MIDI_CHANNELS };
 typedef struct {
   uint8_t original, sent;
   bool used;
 } ChannelVolume;
 
 typedef struct {
-  ChannelVolume channels[MIDI_CHANNELS];
+  ChannelVolume channels[OUTPUT_CHANNELS];
   int64_t startUs, nextUs;
   uint32_t durationUs;
   uint8_t gain;
@@ -77,6 +79,7 @@ typedef struct {
   bool streamActive;
   bool streamLaOnly;
   bool streamTick;
+  bool streamSetup;
   uint8_t (*streamPackets)[4];
   // [streamTail, streamHead) can be sent. [streamHead, streamWrite) holds this tick's controls.
   unsigned streamHead, streamTail, streamWrite;
@@ -88,8 +91,13 @@ typedef struct {
 
   uint16_t loopLimit, fadeMs, passes;
   MidiFade fade;
-  uint16_t restoreMask;
-  uint8_t restoreVolume[MIDI_CHANNELS];
+  uint32_t restoreMask;
+  smf_port_mode_t portMode, nextPortMode;
+  bool dualCable;
+  uint8_t sysexCable;
+  uint8_t silenceEnd;
+  bool sentCableB;
+  uint8_t restoreVolume[OUTPUT_CHANNELS];
   bool sentMidi;
   bool sysexOpen;
   bool finishSysex;
@@ -105,7 +113,6 @@ typedef struct {
 static Midi midi = {
     .status = {.state = OTG_STATE_STARTING},
     .startedAt = -1,
-    .silenceChannel = MIDI_CHANNELS,
 };
 static StaticSemaphore_t midiLockStorage;
 static SemaphoreHandle_t midiLock;
@@ -138,9 +145,66 @@ static void clearMidiStream(Midi* self) {
   self->stream = (MidiByteStream){0};
 }
 
+// Only packEvents (SMF) feeds this state. The separate Z-MUSIC stream never does.
+// All access is serialized by midiLock, including the display task's snapshot.
+typedef struct {
+  uint32_t keys[4];
+  uint8_t volume, expression, pan, peak, note;
+} SmfVisualChannel;
+
+static SmfVisualChannel visualChannels[MIDI_CHANNELS];
+
+static void clearVisualNotes(SmfVisualChannel* ch) {
+  memset(ch->keys, 0, sizeof(ch->keys));
+  ch->peak = 0;
+}
+
+static void resetSmfVisual(void) {
+  for (int i = 0; i < MIDI_CHANNELS; ++i) {
+    visualChannels[i] = (SmfVisualChannel){
+        .volume = 100, .expression = 127, .pan = 64, .note = 0xff};
+  }
+}
+
+static void trackSmfEvent(const smf_event_t* event) {
+  SmfVisualChannel* ch = &visualChannels[event->bytes[0] & 15];
+  const uint8_t key = event->bytes[1], value = event->bytes[2];
+  if (event->cin == 8 || event->cin == 9) {
+    const uint32_t bit = 1u << (key & 31);
+    if (event->cin == 8 || !value) {
+      ch->keys[key / 32] &= ~bit;
+    } else {
+      ch->keys[key / 32] |= bit;
+      ch->note = key;
+      // Match the other Visual meters: latch the strongest attack until the next frame.
+      const uint32_t full = 127u * 127 * 127;
+      const uint32_t strength = (uint32_t)value * ch->volume * ch->expression;
+      const uint8_t level = (strength * 15 + full - 1) / full;
+      if (level > ch->peak) ch->peak = level;
+    }
+  } else if (event->cin == 11) {
+    switch (key) {
+      case 7: ch->volume = value; break;
+      case 10: ch->pan = value; break;
+      case 11: ch->expression = value; break;
+      case 121: ch->expression = 127; break;
+      case 120:
+      case 123:
+      case 124:
+      case 125:
+      case 126:
+      case 127: clearVisualNotes(ch); break;
+    }
+  }
+}
+
 static void requestSilence(Midi* self, bool finishSysex) {
+  for (int i = 0; i < MIDI_CHANNELS; ++i) clearVisualNotes(&visualChannels[i]);
   self->finishSysex = finishSysex && self->sysexOpen;
   if (self->sentMidi) {
+    if (self->silenceChannel >= self->silenceEnd) self->silenceEnd = MIDI_CHANNELS;
+    if (self->sentCableB) self->silenceEnd = OUTPUT_CHANNELS;
+    self->sentCableB = false;
     self->silenceChannel = 0;
     self->silenceStep = 0;
     self->sentMidi = false;
@@ -149,7 +213,7 @@ static void requestSilence(Midi* self, bool finishSysex) {
 
 static void endPass(Midi* self) {
   // Multiple closes can precede a single USB transfer. Preserve pending restores.
-  for (unsigned ch = 0; ch < MIDI_CHANNELS; ++ch) {
+  for (unsigned ch = 0; ch < OUTPUT_CHANNELS; ++ch) {
     const ChannelVolume* v = &self->fade.channels[ch];
     if (v->used && v->sent != v->original) {
       self->restoreMask |= 1u << ch;
@@ -161,12 +225,14 @@ static void endPass(Midi* self) {
 }
 
 static void resetMidiOutput(Midi* self) {
+  resetSmfVisual();
   self->passes = 0;
   endPass(self);
   clearMidiStream(self);
 }
 
 static void rewindMidi(Midi* self) {
+  resetSmfVisual();
   self->mt32ResetRequested = false;
   self->loop.valid = false;
   self->passes = 0;
@@ -178,7 +244,7 @@ static void rewindMidi(Midi* self) {
   // The file header and first event were checked when it was opened.
   smf_start(&self->player, self->file.data, self->file.size);
   self->next = smf_next_loop(&self->player, &self->event, &self->loop);
-  self->displayResetRequested = self->outputReady && midi_is_la_only(self->player.midiDevices);
+  self->displayResetRequested = self->outputReady && midi_is_la_only(self->file.midiDevices);
   if (self->outputReady) self->status.playback = OTG_PLAYBACK_READY;
 }
 
@@ -198,6 +264,7 @@ static esp_err_t openMidi(MidiFile* file) {
   smf_event_t event = {0};
   if (!smf_start(&player, file->data, file->size)) return ESP_ERR_INVALID_RESPONSE;
   const uint8_t* text;
+  smf_scan(&player, &file->midiDevices, &file->usesBothPorts);
   const size_t length = smf_read_title(&player, &text);
   if (length > 0) {
     char title[OTG_TITLE_CAPACITY];
@@ -214,8 +281,9 @@ static esp_err_t openMidi(MidiFile* file) {
     xSemaphoreGive(lock);
     return ESP_ERR_INVALID_RESPONSE;
   }
+  midi.portMode = midi.nextPortMode;
   midi.file = *file;
-  midi.displayResetRequested = midi.outputReady && midi_is_la_only(player.midiDevices);
+  midi.displayResetRequested = midi.outputReady && midi_is_la_only(file->midiDevices);
   midi.player = player;
   midi.event = event;
   midi.next = next;
@@ -235,7 +303,7 @@ static void playMidi(Midi* self) {
     rewindMidi(self);
   }
   if (self->status.playback == OTG_PLAYBACK_READY)
-    self->mt32ResetRequested = midi_is_la_only(self->player.midiDevices);
+    self->mt32ResetRequested = midi_is_la_only(self->file.midiDevices);
   self->status.playback = OTG_PLAYBACK_PLAYING;
 }
 
@@ -284,8 +352,28 @@ static void pumpHost(usb_host_client_handle_t client, TickType_t waitTicks) {
 typedef struct {
   uint8_t interfaceNumber;
   uint8_t endpoint;
+  bool dualCable;
   uint16_t packetSize;
 } MidiOutput;
+
+// USB-MIDI 1.0 class-specific OUT endpoint: jack list order defines cable numbers.
+static bool hasTwoMidiCables(const usb_config_desc_t* config, const usb_ep_desc_t* ep) {
+  const uint8_t* p = (const uint8_t*)ep + ep->bLength;
+  const uint8_t* end = (const uint8_t*)config + config->wTotalLength;
+  while (end - p >= 2 && p[0] >= 2 && p[0] <= end - p) {
+    if (p[1] == 0x04 || p[1] == 0x05) break;  // Next interface or endpoint.
+    if (p[1] == 0x25 && p[0] >= 6 && p[2] == 1)
+      return p[3] >= 2 && p[3] <= p[0] - 4 && p[4] != p[5];
+    p += p[0];
+  }
+  return false;
+}
+
+static smf_port_mode_t effectivePort(const Midi* self) {
+  // Fall back for this song only. Keep the B preference for the next A/B file.
+  if (self->portMode == SMF_PORT_B && !self->file.usesBothPorts) return SMF_PORT_A;
+  return self->portMode == SMF_PORT_AUTO && !self->dualCable ? SMF_PORT_A : self->portMode;
+}
 
 static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* connected,
                                    MidiOutput* output) {
@@ -324,6 +412,7 @@ static esp_err_t identifyMidiPorts(usb_device_handle_t device, otg_status_t* con
         output->interfaceNumber = interface->bInterfaceNumber;
         output->endpoint = endpoint->bEndpointAddress;
         output->packetSize = packetSize;
+        output->dualCable = midiStreaming && hasTwoMidiCables(config, endpoint);
       }
     }
   }
@@ -374,7 +463,7 @@ static void cancelTransfer(Midi* self) {
 
 static void appendPacket(Midi* self, int* bytes, uint8_t cin, uint8_t a, uint8_t b, uint8_t c) {
   uint8_t* packet = self->transfer->data_buffer + *bytes;
-  packet[0] = cin;  // USB-MIDI cable 0.
+  packet[0] = cin;  // High nibble selects the USB-MIDI cable.
   packet[1] = a;
   packet[2] = b;
   packet[3] = c;
@@ -386,16 +475,34 @@ static uint8_t scaledVolume(const MidiFade* fade, uint8_t original) {
 }
 
 // Track actual USB order after same-tick controller coalescing.
-static bool appendMusic(Midi* self, int* bytes, int capacity, uint8_t cin,
+bool otg_take_smf_visual(otg_smf_visual_t* out) {
+  SemaphoreHandle_t lock = __atomic_load_n(&midiLock, __ATOMIC_ACQUIRE);
+  if (!lock || xSemaphoreTake(lock, 0) != pdTRUE) return false;
+  memset(out->keys, 0, sizeof(out->keys));
+  for (int i = 0; i < MIDI_CHANNELS; ++i) {
+    SmfVisualChannel* ch = &visualChannels[i];
+    for (int j = 0; j < 4; ++j) out->keys[j] |= ch->keys[j];
+    out->level[i] = scaledVolume(&midi.fade, ch->peak);
+    out->pan[i] = ch->pan;
+    out->note[i] = ch->note;
+    ch->peak = 0;
+  }
+  xSemaphoreGive(lock);
+  return true;
+}
+
+static bool appendMusic(Midi* self, int* bytes, int capacity, uint8_t header,
                         uint8_t a, uint8_t b, uint8_t c) {
+  const uint8_t cin = header & 15;
+  const uint8_t channel = (header & 0x10) | (a & 15);
   if ((cin == 9 && c) || (cin == 11 && b == 7)) {
-    ChannelVolume* v = &self->fade.channels[a & 15];
+    ChannelVolume* v = &self->fade.channels[channel];
     if (!v->used) {
       *v = (ChannelVolume){.original = 100, .sent = 100, .used = true};
       // Set volume before the first note, even when it must wait for the next packet.
       if (cin == 9 && self->fade.durationUs) {
         v->sent = scaledVolume(&self->fade, v->original);
-        appendPacket(self, bytes, 0x0B, 0xB0 | (a & 15), 7, v->sent);
+        appendPacket(self, bytes, (header & 0xf0) | 0x0B, 0xB0 | (a & 15), 7, v->sent);
         if (*bytes + 4 > capacity) return false;
       }
     }
@@ -404,7 +511,7 @@ static bool appendMusic(Midi* self, int* bytes, int capacity, uint8_t cin,
       c = v->sent = scaledVolume(&self->fade, c);
     }
   }
-  appendPacket(self, bytes, cin, a, b, c);
+  appendPacket(self, bytes, header, a, b, c);
   return true;
 }
 
@@ -417,12 +524,12 @@ static int packFade(Midi* self, int64_t now) {
     fade->gain = elapsed >= fade->durationUs ? 0 : 127 - elapsed * 127 / fade->durationUs;
   fade->updating = true;
   int bytes = 0;
-  for (unsigned ch = 0; ch < MIDI_CHANNELS; ++ch) {
+  for (unsigned ch = 0; ch < OUTPUT_CHANNELS; ++ch) {
     ChannelVolume* v = &fade->channels[ch];
     const uint8_t value = scaledVolume(fade, v->original);
     if (!v->used || v->sent == value) continue;
     if (bytes + 4 > self->packetSize) return bytes;
-    appendPacket(self, &bytes, 0x0B, 0xB0 | ch, 7, value);
+    appendPacket(self, &bytes, (ch & 0x10) | 0x0B, 0xB0 | (ch & 15), 7, value);
     v->sent = value;
   }
   fade->updating = false;
@@ -432,9 +539,9 @@ static int packFade(Midi* self, int64_t now) {
 
 static int packRestore(Midi* self) {
   int bytes = 0;
-  for (unsigned ch = 0; ch < MIDI_CHANNELS && bytes + 4 <= self->packetSize; ++ch) {
+  for (unsigned ch = 0; ch < OUTPUT_CHANNELS && bytes + 4 <= self->packetSize; ++ch) {
     if (!(self->restoreMask & (1u << ch))) continue;
-    appendPacket(self, &bytes, 0x0B, 0xB0 | ch, 7, self->restoreVolume[ch]);
+    appendPacket(self, &bytes, (ch & 0x10) | 0x0B, 0xB0 | (ch & 15), 7, self->restoreVolume[ch]);
     self->restoreMask &= ~(1u << ch);
   }
   return bytes;
@@ -449,8 +556,10 @@ static bool endsSysEx(const uint8_t* packet) {
 static int64_t dinDeadline(int64_t previous, int64_t now, const uint8_t* data, int bytes) {
   // USB-MIDI CIN determines the payload length, excluding header and padding.
   static const uint8_t lengths[16] = {0, 0, 2, 3, 3, 1, 2, 3, 3, 3, 3, 3, 2, 2, 3, 1};
-  int payload = 0;
-  for (int i = 0; i < bytes; i += 4) payload += lengths[data[i] & 15];
+  // The two DIN outputs drain in parallel.
+  int counts[2] = {0};
+  for (int i = 0; i < bytes; i += 4) counts[(data[i] >> 4) & 1] += lengths[data[i] & 15];
+  const int payload = counts[0] > counts[1] ? counts[0] : counts[1];
   int64_t end = (previous > now ? previous : now) + payload * MIDI_BYTE_US;
   // Drain through F7 and leave a 1 ms gap before starting another transfer.
   if (bytes && endsSysEx(data + bytes - 4)) end += MIDI_LEAD_US + 1000;
@@ -459,12 +568,26 @@ static int64_t dinDeadline(int64_t previous, int64_t now, const uint8_t* data, i
 
 static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
   int bytes = 0;
+  const smf_port_mode_t route = effectivePort(self);
   while (self->next == SMF_EVENT && self->event.timeUs <= elapsed &&
          bytes + 4 <= self->packetSize) {
     const smf_event_t* event = &self->event;
-    if (!appendMusic(self, &bytes, self->packetSize, event->cin,
+    // Consume both timelines, including tempo and loop markers. Never fold B into A.
+    if (event->port > 1 || (route == SMF_PORT_A && event->port != 0) ||
+        (route == SMF_PORT_B && event->port != 1)) {
+      self->next = smf_next_loop(&self->player, &self->event, &self->loop);
+      continue;
+    }
+    const uint8_t cable = route == SMF_PORT_AUTO ? event->port : 0;
+    if (cable) self->sentCableB = true;
+    if (!appendMusic(self, &bytes, self->packetSize, (cable << 4) | event->cin,
                      event->bytes[0], event->bytes[1], event->bytes[2])) break;
-    if (event->cin == 0x04) self->sysexOpen = true;
+    // Cable 0 carries A in dual mode, or the selected port in single-output mode.
+    if (cable == 0) trackSmfEvent(event);
+    if (event->cin == 0x04) {
+      self->sysexOpen = true;
+      self->sysexCable = cable;
+    }
     if (event->cin >= 0x05 && event->cin <= 0x07) self->sysexOpen = false;
     self->next = smf_next_loop(&self->player, &self->event, &self->loop);
     if ((sysexOnly && !self->sysexOpen) ||
@@ -476,13 +599,14 @@ static int packEvents(Midi* self, uint64_t elapsed, bool sysexOnly) {
 static int packSilence(Midi* self) {
   int bytes = 0;
   if (self->sysexOpen) {
-    appendPacket(self, &bytes, 0x05, 0xF7, 0, 0);
+    appendPacket(self, &bytes, (self->sysexCable << 4) | 0x05, 0xF7, 0, 0);
     self->sysexOpen = false;
   }
-  while (self->silenceChannel < MIDI_CHANNELS && bytes + 4 <= self->packetSize) {
+  while (self->silenceChannel < self->silenceEnd && bytes + 4 <= self->packetSize) {
     // Munt ignores CC120. Release sustain before All Notes Off, even across transfers.
     static const uint8_t controls[] = {120, 64, 123};
-    appendPacket(self, &bytes, 0x0B, 0xB0 | self->silenceChannel, controls[self->silenceStep], 0);
+    const uint8_t ch = self->silenceChannel;
+    appendPacket(self, &bytes, (ch & 0x10) | 0x0B, 0xB0 | (ch & 15), controls[self->silenceStep], 0);
     if (++self->silenceStep == sizeof(controls)) {
       self->silenceStep = 0;
       ++self->silenceChannel;
@@ -497,7 +621,10 @@ static int packStream(Midi* self) {
     const uint8_t* event = self->streamPackets[self->streamTail];
     if (!appendMusic(self, &bytes, self->packetSize,
                      event[0], event[1], event[2], event[3])) break;
-    if (event[0] == 0x04) self->sysexOpen = true;
+    if (event[0] == 0x04) {
+      self->sysexOpen = true;
+      self->sysexCable = 0;
+    }
     if (event[0] >= 0x05 && event[0] <= 0x07) self->sysexOpen = false;
     self->streamTail = (self->streamTail + 1) & MIDI_STREAM_MASK;
     if (endsSysEx(event)) break;
@@ -561,6 +688,12 @@ static bool serviceMidi(Midi* self, int64_t now) {
     if (self->streamActive && streamSentGsReset(self, self->transfer->data_buffer,
                                                 self->transfer->actual_num_bytes))
       self->dinReadyAt += 100000;  // Allow the module to reset before pitch bend range and other CCs.
+    else if (self->streamActive && self->streamSetup && self->transfer->actual_num_bytes >= 4 &&
+             endsSysEx(self->transfer->data_buffer + self->transfer->actual_num_bytes - 4)) {
+      // Z-MUSIC common commands wait three VBlanks after F7 (eox_w).
+      // dinDeadline already includes 1 ms. Keep the longer GS reset wait above.
+      self->dinReadyAt += 49000;
+    }
   }
 
   if (self->mt32ResetPacket == 4) {
@@ -581,7 +714,7 @@ static bool serviceMidi(Midi* self, int64_t now) {
   }
   self->finishSysex = false;
 
-  if (self->silenceChannel < MIDI_CHANNELS) {
+  if (self->silenceChannel < self->silenceEnd) {
     return submitTransfer(self, packSilence(self), now);
   }
 
@@ -589,7 +722,7 @@ static bool serviceMidi(Midi* self, int64_t now) {
   // Recheck queued requests after a song change. An in-flight SysEx finishes above.
   if (self->displayResetRequested || self->mt32ResetRequested) {
     const bool laOnly = self->streamActive ? self->streamLaOnly
-        : self->file.data && midi_is_la_only(self->player.midiDevices);
+        : self->file.data && midi_is_la_only(self->file.midiDevices);
     if (!laOnly) {
       self->displayResetRequested = false;
       self->mt32ResetRequested = false;
@@ -690,7 +823,7 @@ static bool recoverMidiOutput(Midi* self, usb_host_client_handle_t client,
   self->mt32ResetPacket = 0;
   self->mt32ReadyAt = 0;
   self->dinReadyAt = 0;
-  self->silenceChannel = MIDI_CHANNELS;
+  self->silenceChannel = self->silenceEnd = 0;
   self->sentMidi = true;  // Stop leftover notes when playback is requested again.
   setOutputReady(self, true);
   self->status.error = ESP_OK;
@@ -724,6 +857,7 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
   }
 
   SemaphoreHandle_t lock = lockMidi();
+  self->dualCable = port->dualCable;
   self->outputClient = client;
   setOutputReady(self, true);
   self->status = connected;
@@ -734,7 +868,7 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
     lock = lockMidi();
     const bool ok = serviceMidi(self, esp_timer_get_time());
     const bool active = self->streamActive || self->pending || self->mt32ResetPacket ||
-                        self->restoreMask || self->silenceChannel < MIDI_CHANNELS ||
+                        self->restoreMask || self->silenceChannel < self->silenceEnd ||
                         self->status.playback == OTG_PLAYBACK_PLAYING;
     if (!ok) {
       setOutputReady(self, false);
@@ -768,9 +902,13 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
   releaseMidiInterface(client, device, port->interfaceNumber);
   lock = lockMidi();
   setOutputReady(self, false);
+  resetSmfVisual();
   clearMidiStream(self);
   self->fade = (MidiFade){0};
-  self->passes = self->restoreMask = 0;
+  self->passes = 0;
+  self->restoreMask = 0;
+  self->dualCable = false;
+  self->sentCableB = false;
   self->outputClient = NULL;
   self->transfer = NULL;
   self->submitted = false;
@@ -780,7 +918,7 @@ static void useMidiOutput(Midi* self, usb_host_client_handle_t client, usb_devic
   self->mt32ResetPacket = 0;
   self->mt32ReadyAt = 0;
   self->dinReadyAt = 0;
-  self->silenceChannel = MIDI_CHANNELS;
+  self->silenceChannel = self->silenceEnd = 0;
   xSemaphoreGive(lock);
 }
 
@@ -1006,6 +1144,14 @@ void otg_reset(void) {
   xSemaphoreGive(lock);
 }
 
+// Applied when opening an SMF, never switch a live note to another cable.
+void otg_set_smf_port(smf_port_mode_t mode) {
+  SemaphoreHandle_t lock = lockMidi();
+  if (!lock) return;
+  midi.nextPortMode = mode;
+  xSemaphoreGive(lock);
+}
+
 void otg_set_smf_loops(uint16_t count, uint16_t fadeMs) {
   SemaphoreHandle_t lock = lockMidi();
   if (lock == NULL) return;
@@ -1038,6 +1184,7 @@ bool otg_begin_midi_stream(uint32_t connection, bool laOnly) {
   if (ready) {
     midi.streamLaOnly = laOnly;
     if (!midi.streamActive) midi.displayResetRequested = laOnly;
+    midi.streamSetup = true;
     midi.streamActive = true;
     usb_host_lib_unblock();
   }
@@ -1049,6 +1196,7 @@ void otg_set_midi_tick(bool active) {
   SemaphoreHandle_t lock = lockMidi();
   if (lock == NULL) return;
   if (midi.streamActive) {
+    if (active) midi.streamSetup = false;
     midi.streamTick = active;
     if (!active && midi.streamHead != midi.streamWrite) {
       const bool queueWasEmpty = midi.streamHead == midi.streamTail;
@@ -1184,7 +1332,7 @@ bool otg_midi_stream_pending(void) {
                                              esp_timer_get_time() < midi.mt32ReadyAt ||
                                              esp_timer_get_time() < midi.dinReadyAt ||
                                              midi.submitted || midi.streamHead != midi.streamTail ||
-                                             midi.restoreMask || midi.silenceChannel < MIDI_CHANNELS);
+                                             midi.restoreMask || midi.silenceChannel < midi.silenceEnd);
   xSemaphoreGive(lock);
   return pending;
 }
@@ -1217,12 +1365,14 @@ otg_status_t otg_get_status(void) {
   if (lock == NULL) return (otg_status_t){.state = OTG_STATE_STARTING};
   otg_status_t snapshot = midi.status;
   snapshot.fileError = midi.fileError;
-  snapshot.midiDevices = midi.player.midiDevices;
+  snapshot.midiDevices = midi.file.midiDevices;
   snapshot.outputReady = midi.outputReady;
+  snapshot.smfPort = effectivePort(&midi);
   memcpy(snapshot.title, midi.title, sizeof(snapshot.title));
   snapshot.trackNumber = midi.trackNumber;
   snapshot.trackCount = midi.trackCount;
   snapshot.quickTime = midi.quickTime;
+  snapshot.usesBothPorts = midi.file.usesBothPorts;
   xSemaphoreGive(lock);
   return snapshot;
 }

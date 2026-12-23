@@ -97,14 +97,14 @@ static bool readMeta(smf_player_t* player, smf_track_t* track, SmfTitle* title, 
     return false;
   }
 
+  if (type == 0x21 && length == 1) track->port = track->cursor[0];
   if (type == 0x2F) {
     track->cursor = NULL;
     return length == 0;
   }
-  // Only inspect short text, track, instrument and device names during initialization.
-  if (!title && !player->notesStarted && length <= 256 &&
-      (type == 0x01 || type == 0x03 || type == 0x04 || type == 0x09))
-    midi_read_names(&player->midiDevices, track->cursor, track->cursor + length);
+  // Include copyright, track, instrument and device names, but not lyrics.
+  if (player->scanDevices && ((type >= 1 && type <= 4) || type == 9))
+    midi_read_names(player->scanDevices, track->cursor, track->cursor + length);
   if (type == 0x03 && title != NULL) {
     const uint8_t* text = track->cursor;
     const uint8_t* end = memchr(text, 0, length);
@@ -135,7 +135,9 @@ static bool canFinishUnterminatedSysEx(const smf_track_t* track) {
 
 static bool readSystemEvent(smf_player_t* player, smf_track_t* track, uint8_t status) {
   ++track->cursor;
-  track->runningStatus = 0;
+  // KATHA.MID resumes the previous channel's running status after F0 SysEx.
+  // Keep it local to this track. F7 escape events still clear it.
+  if (status != 0xF0) track->runningStatus = 0;
   uint32_t length;
   if (!readVariableLength(track, &length) || length > (size_t)(track->end - track->cursor)) {
     return false;
@@ -158,8 +160,11 @@ static bool readSystemEvent(smf_player_t* player, smf_track_t* track, uint8_t st
   if (!readNextTick(track)) return false;
   if (exclusive && payloadEnd == end && !canFinishUnterminatedSysEx(track)) return false;
 
-  if (exclusive && !player->notesStarted)
-    midi_read_sysex(&player->midiDevices, data, payloadEnd - data);
+  if (exclusive && player->scanDevices) {
+    midi_scan_sysex(player->scanDevices, data, payloadEnd - data);
+    return true;  // No USB packetization during the scan.
+  }
+  player->systemPort = track->port;
   player->systemCursor = data;
   player->systemEnd = payloadEnd;
   player->systemExclusive = exclusive;
@@ -169,6 +174,7 @@ static bool readSystemEvent(smf_player_t* player, smf_track_t* track, uint8_t st
 
 static void emitSystemPacket(smf_player_t* player, smf_event_t* event) {
   event->timeUs = player->timeUs;
+  event->port = player->systemPort;
   memset(event->bytes, 0, sizeof(event->bytes));
   if (!player->systemExclusive) {
     // An SMF F7 escape does not itself add a byte to the MIDI stream.
@@ -251,6 +257,7 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
     event->timeUs = player->timeUs;
     event->bytes[0] = status;
     event->cin = type;
+    event->port = next->port;
     event->bytes[2] = 0;
     for (uint8_t i = 0; i < dataSize; ++i) {
       const uint8_t byte = *next->cursor++;
@@ -258,7 +265,6 @@ static smf_result_t readEvent(smf_player_t* player, smf_event_t* event, SmfTitle
       event->bytes[i + 1] = byte;
     }
     if (!readNextTick(next)) return SMF_INVALID;
-    if (type == 0x9 && event->bytes[2] != 0) player->notesStarted = true;
     return SMF_EVENT;
   }
 }
@@ -269,6 +275,22 @@ smf_result_t smf_next(smf_player_t* player, smf_event_t* event) {
 
 smf_result_t smf_next_loop(smf_player_t* player, smf_event_t* event, smf_loop_t* loop) {
   return readEvent(player, event, NULL, loop);
+}
+
+void smf_scan(const smf_player_t* initial, uint32_t* devices, bool* usesBothPorts) {
+  // A single linear pass per track also covers events after the first note or loopEnd.
+  *devices = 0;
+  unsigned ports = 0;
+  smf_player_t scan = {.trackCount = 1, .division = initial->division, .scanDevices = devices};
+  for (uint16_t i = 0; i < initial->trackCount; ++i) {
+    scan.tracks[0] = initial->tracks[i];
+    scan.tick = 0;
+    smf_event_t event;
+    while (smf_next(&scan, &event) == SMF_EVENT) {
+      if (event.cin >= 8 && event.cin <= 14 && event.port < 2) ports |= 1u << event.port;
+    }
+  }
+  *usesBothPorts = ports == 3;
 }
 
 size_t smf_read_title(const smf_player_t* initial, const uint8_t** text) {

@@ -1,4 +1,5 @@
 #include "./config.h"
+#include "otg.h"
 
 #include <Arduino.h>
 #include <FS.h>
@@ -71,6 +72,8 @@ static const char* configSlug(tConfig item) {
       return "vwrotate";
     case CFG_MIDI_DELAY:
       return "mididelay";
+    case CFG_MIDI_PORT:
+      return "midiport";
     case CFG_MODE:
       return "mode";
     default:
@@ -226,6 +229,14 @@ void NDConfig::init() {
                    {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
                    {"5ms", "10ms", "15ms", "20ms", "25ms", "30ms", "35ms"},
                    {5, 10, 15, 20, 25, 30, 35}});
+
+  items.push_back({"midiport",
+                   0,
+                   "MIDI出力",
+                   "MIDI Port",
+                   {"自動 A/B", "Aのみ", "Bのみ"},
+                   {"Auto A/B", "A only", "B only"},
+                   {SMF_PORT_AUTO, SMF_PORT_A, SMF_PORT_B}});
 
   items.push_back({"mode",
                    0,

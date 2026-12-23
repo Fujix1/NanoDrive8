@@ -80,6 +80,7 @@ typedef enum {
   CFG_CONTROL,     // 操作セット
   CFG_VWROTATE,    // ビジュアル表示回転
   CFG_MIDI_DELAY,  // MIDI遅延補正
+  CFG_MIDI_PORT,   // SMFの出力ポート
   CFG_MODE,        // 動作モード
   CFG_UNKNOWN,
 } tConfig;

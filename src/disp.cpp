@@ -577,7 +577,11 @@ static void preparePlayerLabels(const tDispData& data) {
     lblAuthor.prepareCaption(data.authorEn);
     lblSystem.prepareCaption(data.systemEn);
   }
-  lblDetail.prepareCaption(data.date);
+  if (data.usesBothPorts) {
+    lblDetail.prepareCaption(ndConfig.get(CFG_LANG) == LANG_JA ? "マルチティンバー" : "Multitimbral");
+  } else {
+    lblDetail.prepareCaption(data.date);
+  }
 }
 
 static void drawPreparedPlayerLabels() {
@@ -1127,9 +1131,14 @@ static void dispUpdateWorker() {
         visualWindow.update();
         return;
       }
-      if (ND::fileFormat == FileFormat::SMF && !ND::isPaused) {
+      if (ND::fileFormat == FileFormat::SMF) {
+        visualWindow.update();
+        if (ND::isPaused) {
+          const bool visible = isPlayHoldCountdownActive() || ((millis() / 500) & 1) == 0;
+          visualWindow.updateHeader(playerWindow.dispData.time, visible);
+          return;
+        }
         const int64_t sec = MIDI.status().positionUs / 1000000;
-        visualWindow.updateLabels();
         if (playerWindow.dispData.time != sec) {
           visualWindow.updateHeader(sec);
           playerWindow.dispData.time = sec;
@@ -1331,7 +1340,10 @@ static const char* shownMidiConnection = "";
 static const char* midiConnectionLabel(const otg_status_t& status) {
   if (status.state == OTG_STATE_ERROR || status.error != ESP_OK)
     return "USB Error";
-  if (status.outputReady) return "MIDI Connceted";
+  if (status.outputReady) {
+    if (status.smfPort == SMF_PORT_AUTO) return "MIDI A / B";
+    return status.smfPort == SMF_PORT_B ? "MIDI B" : "MIDI A";
+  }
   if (status.state == OTG_STATE_CONNECTED &&
       (status.device == OTG_DEVICE_MIDI_NO_OUT || status.device == OTG_DEVICE_MIDI_IN))
     return "MIDI Output Unavailable";
@@ -1356,17 +1368,7 @@ static void drawPlayerMidiFooter(const char* label) {
 }
 
 static void updatePlayerMidiFooter(const otg_status_t& status) {
-  // The SMF system may become known after the initial screen draw.
-  auto& data = playerWindow.dispData;
-  if (ND::fileFormat == FileFormat::SMF && status.fileError == ESP_OK) {
-    if (data.midiDevices != status.midiDevices) {
-      data.setMidiDevices(status.midiDevices);
-      lblAuthor.setCaption(ndConfig.get(CFG_LANG) == LANG_JA ? data.authorJp : data.authorEn);
-      lcd.setClipRect(28, kPlayerDetailsY + 20, LCD_W - 28, 17);
-      frameBuffer.pushSprite(0, 0);
-      lcd.clearClipRect();
-    }
-  }
+  // 曲の機種名は事前スキャンで確定済み。ここでは接続状態だけを更新する。
   const char* label = midiConnectionLabel(status);
   if (strcmp(shownMidiConnection, label) == 0) return;
   drawPlayerMidiFooter(label);
@@ -1622,7 +1624,6 @@ static bool renderPlaybackTimestamp(int64_t sec, bool visible) {
 }
 
 void tDispData::setMidiDevices(uint32_t devices) {
-  midiDevices = devices;
   String names;
   for (unsigned i = 0; const char* name = midi_device_name(devices, i); ++i) {
     if (i) names += " / ";
@@ -1648,7 +1649,7 @@ void PlayerWindow::updateDisp(tDispData data) {
   dispData.trackJp = data.trackJp;
   dispData.type = data.type;
   dispData.compressed = data.compressed;
-  dispData.midiDevices = data.midiDevices;
+  dispData.usesBothPorts = data.usesBothPorts;
   dispData.time = 0;
 
   if (disp.currentView == ViewMode::Player) {
@@ -2345,6 +2346,11 @@ void VisualWindow::draw() {
   preparePlayerLabels(playerWindow.dispData);
   pushVisualImage(frameBuffer, 0, 0, keyboardWidth, keyboardHeight, keyboard);
   switch (ND::fileFormat) {
+    case FileFormat::SMF:
+      if (ND::currentMode == MODE_MIDI) {
+        pushVisualImage(frameBuffer, 0, LCD_H - midiHeight, midiWidth, midiHeight, midi);
+      }
+      break;
     case FileFormat::VGM:
     case FileFormat::VGZ:
       drawLabelClip(frameBuffer, kLabelVgm);
@@ -2406,6 +2412,12 @@ void VisualWindow::update() {
   if (disp.currentView == ViewMode::Visual) {
     if (!tryLockDrawing()) return;
     if (disp.currentView != ViewMode::Visual) {
+      unlockDrawing();
+      return;
+    }
+    if (ND::currentMode == MODE_MIDI && ND::fileFormat == FileFormat::SMF) {
+      updateMidi();
+      lblSongTitle.update();
       unlockDrawing();
       return;
     }
@@ -2527,25 +2539,30 @@ void VisualWindow::update() {
     drawnKeyboardMask = ym2151ChannelMaskSnapshot;
     drawnKeyboardColor = keyColor;
 
-    for (int i = 0; i < 16; i++) {
-      u8_t displayLevel = updateTrackLevelWaterfall(i, levelSnapshot[i]);
-      u8_t peakLevel = updateTrackPeakHold(i);
-      if (lastTrackLevel[i] != displayLevel || lastTrackPeak[i] != peakLevel) {
-        drawLevel(i, displayLevel, peakLevel);
-        lastTrackLevel[i] = displayLevel;
-        lastTrackPeak[i] = peakLevel;
-      }
-      if (lastTrackPan[i] != panSnapshot[i]) {
-        drawPan(i, panSnapshot[i]);
-        lastTrackPan[i] = panSnapshot[i];
-      }
-      if (lastTrackNote[i] != noteSnapshot[i]) {
-        drawNote(i, noteSnapshot[i]);
-        lastTrackNote[i] = noteSnapshot[i];
-      }
-    }
+    updateMeters(panSnapshot, levelSnapshot, noteSnapshot);
     lblSongTitle.update();
     unlockDrawing();
+  }
+}
+
+void VisualWindow::updateMeters(const tPan* panSnapshot, const u8_t* levelSnapshot,
+                                const u8_t* noteSnapshot) {
+  for (int i = 0; i < 16; i++) {
+    u8_t displayLevel = updateTrackLevelWaterfall(i, levelSnapshot[i]);
+    u8_t peakLevel = updateTrackPeakHold(i);
+    if (lastTrackLevel[i] != displayLevel || lastTrackPeak[i] != peakLevel) {
+      drawLevel(i, displayLevel, peakLevel);
+      lastTrackLevel[i] = displayLevel;
+      lastTrackPeak[i] = peakLevel;
+    }
+    if (lastTrackPan[i] != panSnapshot[i]) {
+      drawPan(i, panSnapshot[i]);
+      lastTrackPan[i] = panSnapshot[i];
+    }
+    if (lastTrackNote[i] != noteSnapshot[i]) {
+      drawNote(i, noteSnapshot[i]);
+      lastTrackNote[i] = noteSnapshot[i];
+    }
   }
 }
 
@@ -2572,13 +2589,75 @@ void VisualWindow::updateLabels() {
   unlockDrawing();
 }
 
-// 個別のキーボードを描画する
-// 戻り値: true 描画更新した
-boolean VisualWindow::drawKeyboard(LGFX_Sprite& sprite, t_device device, const NoteInfo* notes) {
+static void drawVisualKey(LGFX_Sprite& sprite, int oct, int note) {
   // 鍵盤描画位置用定数
   const int notePos[12] = {5, 7, 10, 12, 15, 20, 22, 25, 27, 30, 32, 35};
   const int noteWidth[12] = {4, 3, 4, 3, 4, 4, 3, 4, 3, 4, 3, 4};
 
+  int y = keyboard2Height - ((oct - 1) * 35 + notePos[note]) - 10;
+  if (y < 0 || y >= keyboard2Height) {
+    return;
+  }
+
+  if (noteWidth[note] == 3) {
+    fillVisualRect(sprite, 0, y, 15, 3);  // 黒鍵
+  } else {
+    // keyboard2Width=25 に対して x=15 の白鍵側は 9px 幅が上限。
+    fillVisualRect(sprite, 15, y, 10, 4);
+    switch (note) {
+      case 0:
+      case 5:
+        fillVisualRect(sprite, 0, y + 1, 15, 3);
+        break;
+      case 4:
+      case 11:
+        fillVisualRect(sprite, 0, y, 15, 3);
+        break;
+      case 2:
+      case 7:
+      case 9:
+        fillVisualRect(sprite, 0, y + 1, 15, 2);
+        break;
+    }
+  }
+}
+
+void VisualWindow::updateMidi() {
+  otg_smf_visual_t state;
+  if (!otg_take_smf_visual(&state)) return;
+
+  // MIDI 21 = A0. The last visible key in the 281-pixel strip is G8.
+  constexpr int first = 21, last = 115;
+  static uint32_t drawnKeys[4];
+  const uint16_t color = static_cast<uint16_t>(ndConfig.get(CFG_KEYON));
+  if (!keyboardSnapshotValid[YM2151] || color != drawnKeyboardColor ||
+      memcmp(drawnKeys, state.keys, sizeof(drawnKeys)) != 0) {
+    keyboardBuffer.pushSprite(&keyboardBufferSub, 0, 0);
+    keyboardBufferSub.setColor(color);
+    for (int n = first; n <= last; ++n) {
+      if (state.keys[n / 32] & (1u << (n & 31))) {
+        drawVisualKey(keyboardBufferSub, n / 12 - 1, n % 12);
+      }
+    }
+    pushVisualSpriteToLcd(keyboardBufferSub, 2, 0);
+    memcpy(drawnKeys, state.keys, sizeof(drawnKeys));
+    drawnKeyboardColor = color;
+    keyboardSnapshotValid[YM2151] = true;
+  }
+
+  tPan pan[16];
+  for (int ch = 0; ch < 16; ++ch) {
+    const int p = state.pan[ch];
+    pan[ch] = p < 32 ? PAN_LEFT : p > 96 ? PAN_RIGHT : PAN_CENTER;
+    const int n = state.note[ch];
+    state.note[ch] = n >= first && n <= last ? n - first : 0xff;
+  }
+  updateMeters(pan, state.level, state.note);
+}
+
+// 個別のキーボードを描画する
+// 戻り値: true 描画更新した
+boolean VisualWindow::drawKeyboard(LGFX_Sprite& sprite, t_device device, const NoteInfo* notes) {
   bool touched = false;
   const uint16_t keyOnColor = static_cast<uint16_t>(ndConfig.get(CFG_KEYON));
 
@@ -2593,32 +2672,7 @@ boolean VisualWindow::drawKeyboard(LGFX_Sprite& sprite, t_device device, const N
       touched = true;
       const bool masked = device == YM2151 && (keyboardDrawChannelMask & (u8_t)(1u << i));
       sprite.setColor(masked ? C_MASKEDKEY : keyOnColor);
-      int y = keyboard2Height - ((oct - 1) * 35 + notePos[note]) - 10;
-      if (y < 0 || y >= keyboard2Height) {
-        continue;
-      }
-
-      if (noteWidth[note] == 3) {
-        fillVisualRect(sprite, 0, y, 15, 3);  // 黒鍵
-      } else {
-        // keyboard2Width=25 に対して x=15 の白鍵側は 9px 幅が上限。
-        fillVisualRect(sprite, 15, y, 10, 4);
-        switch (note) {
-          case 0:
-          case 5:
-            fillVisualRect(sprite, 0, y + 1, 15, 3);
-            break;
-          case 4:
-          case 11:
-            fillVisualRect(sprite, 0, y, 15, 3);
-            break;
-          case 2:
-          case 7:
-          case 9:
-            fillVisualRect(sprite, 0, y + 1, 15, 2);
-            break;
-        }
-      }
+      drawVisualKey(sprite, oct, note);
     }
   }
   return touched;

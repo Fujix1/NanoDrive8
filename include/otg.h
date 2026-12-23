@@ -36,6 +36,8 @@ typedef enum {
   OTG_PLAYBACK_ERROR,
 } otg_playback_t;
 
+typedef enum { SMF_PORT_AUTO, SMF_PORT_A, SMF_PORT_B } smf_port_mode_t;
+
 enum { OTG_TITLE_CAPACITY = 256 };
 
 typedef struct {
@@ -50,10 +52,22 @@ typedef struct {
   uint32_t trackNumber;
   uint32_t trackCount;
   bool outputReady;
+  smf_port_mode_t smfPort;  // Effective route. AUTO means separate USB cables A and B.
   bool quickTime;
+  bool usesBothPorts;
   char title[OTG_TITLE_CAPACITY];
   uint32_t midiDevices;
 } otg_status_t;
+
+typedef struct {
+  uint32_t keys[4];  // MIDI note 0..127, merged across channels
+  uint8_t level[16];
+  uint8_t pan[16];
+  uint8_t note[16];  // Last note-on, 0xff before the first note
+} otg_smf_visual_t;
+
+// Nonblocking. Consumes only the latched meter peaks.
+bool otg_take_smf_visual(otg_smf_visual_t* out);
 
 // Call otg_close_file() before the player reuses the supplied file buffer.
 void otg_start(uint8_t* cache, size_t capacity);
@@ -62,6 +76,7 @@ esp_err_t otg_open_file(const char* path);
 esp_err_t otg_open_sd_track(const char* path, uint32_t number, uint32_t count);
 esp_err_t otg_play_sd_file(const char* path);
 esp_err_t otg_play_sd_track(const char* path, uint32_t number, uint32_t count);
+void otg_set_smf_port(smf_port_mode_t mode);
 void otg_set_smf_loops(uint16_t count, uint16_t fadeMs);
 void otg_play(void);
 void otg_pause(void);

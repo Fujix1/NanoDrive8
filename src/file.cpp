@@ -1502,6 +1502,7 @@ bool NDFile::openFile(String path) {
     case FileFormat::SMF: {
       const auto number = static_cast<u32_t>(fileTree.getFileIndexInParent(currentNode) + 1);
       const auto count = static_cast<u32_t>(currentNode->parent->fileCount);
+      otg_set_smf_port(static_cast<smf_port_mode_t>(ndConfig.get(CFG_MIDI_PORT)));
       otg_set_smf_loops(ndConfig.get(CFG_NUM_LOOP), ndConfig.get(CFG_FADEOUT));
       const bool outputReadyAtSelection = MIDI.status().outputReady;
       const esp_err_t result = MIDI.open(path.c_str(), number, count);
@@ -1514,7 +1515,10 @@ bool NDFile::openFile(String path) {
                            "MIDI Load Error", "MIDI 読み込みエラー",
                            !failed && status.quickTime ? "QuickTime MIDI" : "", "--", "--",
                            FORMAT_LABEL[(int)FileFormat::SMF], 0, number, count, false};
-      if (!failed) display.setMidiDevices(status.midiDevices);
+      if (!failed) {
+        display.setMidiDevices(status.midiDevices);
+        display.usesBothPorts = status.usesBothPorts;
+      }
       playerWindow.updateDisp(display);
       if (!failed && outputReadyAtSelection && status.outputReady) {
         ND::isPaused = ndConfig.get(CFG_PAUSE) != HOLD_NONE;
