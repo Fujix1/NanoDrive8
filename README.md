@@ -80,7 +80,7 @@ From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supporte
 一部ゲームの ADPCM データはオリジナルでも DC を中央に保持できいないものが存在します（あすか120％など）。このデータはドラムなどの音にブツブツ音が混ざります。
 
 各実装ではおのおのの工夫により DC の急激な変化によるノイズを抑えているようです。本実装では 再サンプルモードにてハイパスフィルタ適用により DC 成分を除去しています。
-
+<br><br>
 
 ## MDX の互換性について
 
@@ -88,7 +88,7 @@ From firmware version 1.2, ZMS and ZMD files of Z-MUSIC are preliminary supporte
 
 もし、特定の MDX が鳴らないというお知らせを頂ける場合は、お手数ですがそのファイル、どの MDX 環境で鳴らすものか、本来どう鳴るかの参照物なども揃えていただけると大変助かります。また、お知らせをいただいても対応できる保証はできません。
 作者はすでに燃え尽きています。
-
+<br><br>
 
 ## ADPCM 処理について
 
@@ -126,7 +126,7 @@ Outside X68000 CZ-600CE コントロール回路図より導出
 -  7.8125kHz: −15.73dB
 -  10kHz: −21.27dB
 -  15.625kHz: −31.94dB
-
+<br><br>
 ## フォルダ別音量設定(ファームウェア v1.0.9以降)
 
 ``setting.json`` ファイルを各ディレクトリに配置すると同じ階層の曲一律で音量調整できます。書式は、
@@ -159,6 +159,17 @@ USB-OTG ケーブルによっては動作しないものがあるようです。
 
 - Easi-Cable OTGケーブル https://www.amazon.co.jp/dp/B00X3MUBZG
 
+### 動作確認済み USB->MIDI 変換ケーブル
+
+- Roland UM-ONE mk2
+- Roland UM-1X
+
+### 動作しない USB->MIDI 変換ケーブル
+
+- ノーブランド変換ケーブル
+<img width="325" height="216" alt="image" src="https://github.com/user-attachments/assets/f97c195a-bb25-4852-9844-5748b2758e59" />
+
+<br><br>
 
 
 ## FAQ
