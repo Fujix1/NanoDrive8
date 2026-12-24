@@ -153,6 +153,8 @@ USB-OTG ケーブルによっては動作しないものがあるようです。
 
 - SinLoon 100W PD充電対応 2 in 1 Type-Cオス-USB-Aメス変換ケーブル https://www.amazon.co.jp/dp/B0F53Y92H2
 - USB C OTG ケーブル電話アダプター 2 in 1 タイプ https://ja.aliexpress.com/item/1005006878883413.html
+<img width="325" alt="" src="https://github.com/user-attachments/assets/1509defe-2a8f-4ce1-9e88-a3f7db34a935" />
+
 
 
 ### 動作しない USB-OTG ケーブル
