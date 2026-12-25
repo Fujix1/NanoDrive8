@@ -160,6 +160,9 @@ USB-OTG ケーブルによっては動作しないものがあるようです。
 ### 動作しない USB-OTG ケーブル
 
 - Easi-Cable OTGケーブル https://www.amazon.co.jp/dp/B00X3MUBZG
+- RouteR PD給電対応 OTGケーブル
+<img width="325" alt="otg" src="https://github.com/user-attachments/assets/64657f28-089f-4551-82e5-2b715a407a79" />
+
 
 ### 動作確認済み USB->MIDI 変換ケーブル
 
